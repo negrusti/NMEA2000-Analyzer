@@ -43,8 +43,37 @@ Supported capture interfaces:
 * Actisense NGT-1 compatible direct serial capture
 * Actisense DLL capture
 * Mastervolt 77030100 USB Interface and compatible Mastervolt HID gateways
+* SocketCAN over SSH with password authentication and `candump -L`
 
 Saved captures are exported in candump format.
+
+### SSH streaming capture
+
+Choose `File -> Capture -> Candump over SSH` and enter the host, SSH port, username,
+password, and one CAN interface (for example, `can0` or `vecan1`). The interface must
+already be configured on the remote Linux host, with `candump` available in PATH.
+The analyzer checks the remote user ID. Non-root accounts run both `candump` and
+`cansend` through `sudo -S`, using the SSH password through standard input. The
+account must have sudo permission for those commands. Root accounts run them directly.
+The password is sent only when sudo prompts for it; passwordless or cached sudo
+commands receive no password input.
+
+The analyzer runs `candump -L`, preserves its Unix timestamps, and streams frames
+directly into memory. Both Assembled and Unassembled views update during capture;
+filters and packet inspection remain available. No temporary capture log is written.
+`Stop` retains the capture for analysis; `File -> Save` explicitly exports it.
+The frame limit (250,000 by default) stops capture while retaining the collected frames.
+
+The dialog remembers the last connection values in
+`%LOCALAPPDATA%\NMEA2000Analyzer\ssh-capture.json`, excluding the password.
+SSH host fingerprints are remembered separately in `ssh-known-hosts.json` in that folder.
+
+`Request device info` uses `cansend` through another channel of the same SSH connection.
+It discovers addresses, claims an available source address, and requests Product
+Information (126996), Configuration Information (126998), and PGN Lists (126464).
+Replies arrive through the running capture stream. The remote interface must support
+transmission, and `cansend` must be available in PATH. Address conflicts are handled
+by yielding and claiming a different address.
 
 ## Views
 

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AnalyzerBuild Condition="'$(AnalyzerBuild)' == ''">../../bin/Debug/net8.0-windows</AnalyzerBuild>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="System.Text.Json" Version="10.0.7" />
+    <Reference Include="NMEA2000Analyzer"><HintPath>$(AnalyzerBuild)/NMEA2000Analyzer.dll</HintPath></Reference>
+    <Reference Include="Newtonsoft.Json"><HintPath>../../bin/Debug/net8.0-windows/Newtonsoft.Json.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

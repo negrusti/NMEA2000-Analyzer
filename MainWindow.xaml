@@ -23,6 +23,7 @@
                 <MenuItem Header="Save" Click="SaveAsCandumpMenuItem_Click" />
                 <MenuItem Header="Save Selected" Click="SaveSelectedAsCandumpMenuItem_Click" />
                 <MenuItem Header="Capture">
+                    <MenuItem Header="Candump over SSH" Click="SshCaptureMenuItem_Click" />
                     <MenuItem x:Name="RecordMenuItem" Header="PCAN" Click="RecordMenuItem_ClickAsync" />
                     <MenuItem Header="Actisense (Direct)" Click="ActisenseCaptureMenuItem_Click" />
                     <MenuItem Header="Actisense (DLL)" Click="ActisenseDllCaptureMenuItem_Click" />
@@ -59,6 +60,22 @@
             <MenuItem Header="About" Click="AboutMenuItem_Click">
             </MenuItem>
         </Menu>
+
+        <TextBlock x:Name="ImportIssuesText" DockPanel.Dock="Top" Visibility="Collapsed"
+                   Margin="12,6" Foreground="DarkOrange" TextWrapping="Wrap" />
+
+        <Border x:Name="SshCaptureBar" DockPanel.Dock="Top" Visibility="Collapsed"
+                Background="#EAF2F8" Padding="12,8">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button x:Name="SshRequestInfoButton" Content="Request device info"
+                            Padding="10,4" Margin="8,0" Click="SshRequestInfoButton_Click" />
+                    <Button x:Name="SshStopButton" Content="Stop" Padding="16,4"
+                            Click="SshStopButton_Click" />
+                </StackPanel>
+                <TextBlock x:Name="SshCaptureStatus" VerticalAlignment="Center" TextWrapping="Wrap" />
+            </DockPanel>
+        </Border>
 
         <!-- Toolbar with Filters -->
         <StackPanel Orientation="Horizontal" DockPanel.Dock="Top" Margin="10">
@@ -190,7 +207,7 @@
                             Background="LightGray"
                             ResizeBehavior="PreviousAndNext"/>
             <TextBox x:Name="JsonViewerTextBox"
-                            Grid.Column="2"    
+                            Grid.Column="2"
                             Margin="3"
                             VerticalScrollBarVisibility="Auto"
                             HorizontalScrollBarVisibility="Auto"

@@ -219,27 +219,7 @@ namespace NMEA2000Analyzer
 
         private static DateTimeOffset? TryParseTimestamp(Nmea2000Record record)
         {
-            if (string.IsNullOrWhiteSpace(record.Timestamp))
-            {
-                return null;
-            }
-
-            if (double.TryParse(record.Timestamp, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-            {
-                return DateTimeOffset.UnixEpoch.AddSeconds(seconds);
-            }
-
-            if (DateTimeOffset.TryParse(record.Timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp))
-            {
-                return timestamp;
-            }
-
-            if (TimeSpan.TryParse(record.Timestamp, CultureInfo.InvariantCulture, out var timeSpan))
-            {
-                return DateTimeOffset.UnixEpoch.Add(timeSpan);
-            }
-
-            return null;
+            return CaptureTimestamp.ForComparison(record.Timestamp);
         }
 
         private static bool IsFastPacket(Nmea2000Record record)

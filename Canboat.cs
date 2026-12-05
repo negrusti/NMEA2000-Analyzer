@@ -104,7 +104,12 @@ namespace NMEA2000Analyzer
             public string name { get; set; }
             public int value { get; set; }
             public string FieldType { get; set; }
-            public float Resolution { get; set; }
+            public double Resolution { get; set; }
+            public bool Signed { get; set; }
+            public bool ZeroExtendShortValues { get; set; }
+            public int[]? ValueByteLengths { get; set; }
+            public ulong? RawRangeMax { get; set; }
+            public long? SignedRawRangeMax { get; set; }
             public string Unit { get; set; }
             public string Bits { get; set; }
             public string LookupEnumeration { get; set; }
@@ -120,6 +125,8 @@ namespace NMEA2000Analyzer
             public string Explanation { get; set; }
             public string Type { get; set; }
             public bool Complete { get; set; }
+            public bool? Fallback { get; set; }
+            public bool PreferOverSeatalk1Decoder { get; set; }
             public int FieldCount { get; set; }
             public int? Length { get; set; }
             public bool TransmissionIrregular { get; set; }
@@ -142,14 +149,23 @@ namespace NMEA2000Analyzer
             public string Id { get; set; }
             public string Name { get; set; }
             public int BitLength { get; set; }
-            public int BitOffset { get; set; }
+            private int bitOffset;
+            public int BitOffset
+            {
+                get => bitOffset;
+                set { bitOffset = value; HasExplicitBitOffset = true; }
+            }
+            internal bool HasExplicitBitOffset { get; private set; }
             public int BitStart { get; set; }
-            public float Resolution { get; set; }
+            public Bitsegment[]? BitSegments { get; set; }
+            public double Resolution { get; set; }
             public bool Signed { get; set; }
             public float? RangeMin { get; set; }
             public float? RangeMax { get; set; }
             // Optional upper bound on the unsigned wire value, checked before scaling.
             public ulong? RawRangeMax { get; set; }
+            // Optional upper bound after sign extension, checked before scaling.
+            public long? SignedRawRangeMax { get; set; }
             public string FieldType { get; set; }
             public string LookupEnumeration { get; set; }
             public string Description { get; set; }
@@ -164,6 +180,13 @@ namespace NMEA2000Analyzer
             public string Condition { get; set; }
             public int BitLengthField { get; set; }
             public string LookupFieldTypeEnumeration { get; set; }
+        }
+
+        public class Bitsegment
+        {
+            public int BitOffset { get; set; }
+            public int BitLength { get; set; }
+            public int ValueBitOffset { get; set; }
         }
 
     }

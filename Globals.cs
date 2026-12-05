@@ -11,6 +11,7 @@ namespace NMEA2000Analyzer
 
         // (MatchingValue, Mask, Index of PGNList)
         public static ILookup<int, (ulong, ulong, int)> PGNListLookup { get; private set; }
+        internal static Dictionary<int, Canboat.Field[]> PgnMatchFields { get; set; } = new();
 
         public static void InitializePGNLookup(List<(int PGN, ulong MatchValue, ulong Mask, int PGNIndex)> tupleList)
         {

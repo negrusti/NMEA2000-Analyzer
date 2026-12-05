@@ -370,31 +370,7 @@ namespace NMEA2000Analyzer
 
         private static DateTimeOffset? TryParseRecordTimestamp(string? timestamp)
         {
-            if (string.IsNullOrWhiteSpace(timestamp))
-            {
-                return null;
-            }
-
-            if (double.TryParse(timestamp, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-            {
-                var wholeSeconds = Math.Truncate(seconds);
-                var fractionalSeconds = seconds - wholeSeconds;
-                return DateTimeOffset.UnixEpoch
-                    .AddSeconds(wholeSeconds)
-                    .AddTicks((long)Math.Round(fractionalSeconds * TimeSpan.TicksPerSecond));
-            }
-
-            if (DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var absoluteTimestamp))
-            {
-                return absoluteTimestamp;
-            }
-
-            if (TimeSpan.TryParse(timestamp, CultureInfo.InvariantCulture, out var elapsed))
-            {
-                return DateTimeOffset.UnixEpoch.Add(elapsed);
-            }
-
-            return null;
+            return CaptureTimestamp.ForComparison(timestamp);
         }
 
         private static string FirstNonEmpty(params string[] values)

@@ -178,28 +178,25 @@ namespace NMEA2000Analyzer
                 }
 
                 ReportReadProgress(progress, "Loading candump records...", reader.BaseStream.Position, fileLength, ref lastReportedPercent);
-                var match = regex.Match(line);
-                if (!match.Success) continue;
-
-                try
+                // Some saved captures contain adjacent records without a newline.
+                // Each timestamp/interface/identifier prefix establishes a new frame.
+                foreach (Match match in regex.Matches(line))
                 {
-                    // Parse the timestamp
-                    var timestamp = double.Parse(match.Groups["timestamp"].Value, CultureInfo.InvariantCulture);
-                    var datetime = DateTimeOffset.FromUnixTimeSeconds((long)timestamp)
-                        .AddMilliseconds((timestamp % 1) * 1000);
+                    try
+                    {
+                        var timestamp = double.Parse(match.Groups["timestamp"].Value, CultureInfo.InvariantCulture);
+                        var datetime = DateTimeOffset.FromUnixTimeSeconds((long)timestamp)
+                            .AddMilliseconds((timestamp % 1) * 1000);
 
-                    var canId = int.Parse(match.Groups["canId"].Value, NumberStyles.HexNumber);
-                    var data = ParseCompactHexPayload(match.Groups["data"].Value);
+                        var canId = int.Parse(match.Groups["canId"].Value, NumberStyles.HexNumber);
+                        var data = ParseCompactHexPayload(match.Groups["data"].Value);
 
-                    records.Add(CreateRecordFromCanFrame(
-                        datetime.ToString("o"),
-                        canId,
-                        data));
-                }
-                catch (Exception ex)
-                {
-                    // Log or handle parse errors for individual lines
-                    Console.WriteLine($"Failed to parse line: {line}. Error: {ex.Message}");
+                        records.Add(CreateRecordFromCanFrame(datetime.ToString("o"), canId, data));
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"Failed to parse line: {line}. Error: {ex.Message}");
+                    }
                 }
             }
 
@@ -260,35 +257,63 @@ namespace NMEA2000Analyzer
         public static List<Nmea2000Record> LoadActisense(string filePath, IProgress<FileLoadProgress>? progress = null)
         {
             var records = new List<Nmea2000Record>(EstimateRecordCapacity(filePath, 52));
+            // TwoCan's timestamped frame export has five metadata columns and
+            // eight data bytes. Standard Actisense text adds a decimal length.
+            // Use evidence from the file rather than interpreting its first
+            // byte as a length independently on each row.
+            var sample = File.ReadLines(filePath)
+                .Where(line => !string.IsNullOrWhiteSpace(line))
+                .Take(1000)
+                .Select(line => line.Split(',').Select(value => value.Trim()).ToArray())
+                .ToArray();
+            var rawFrameExport = sample.Length > 0 &&
+                sample.All(values => values.Length == 13 &&
+                    values.Skip(5).All(value => Regex.IsMatch(value, @"^(?:0[xX])?[0-9a-fA-F]{2}$"))) &&
+                sample.Any(values => !int.TryParse(values[5], NumberStyles.None, CultureInfo.InvariantCulture, out var length) || length > 223);
 
             using (var reader = new StreamReader(filePath))
             {
                 var fileLength = reader.BaseStream.Length;
                 var lastReportedPercent = -1;
+                var lineNumber = 0;
                 while (!reader.EndOfStream)
                 {
                     var line = reader.ReadLine();
+                    lineNumber++;
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     ReportReadProgress(progress, "Loading Actisense records...", reader.BaseStream.Position, fileLength, ref lastReportedPercent);
 
                     var values = line.Split(',').Select(v => v.Trim()).ToArray();
-                    if (values.Length < 8) continue; // Ensure there are enough columns (PGN, Source, Destination, and Data)
+                    if (values.Length < 6)
+                        throw new InvalidDataException($"Actisense text line {lineNumber} is missing metadata or data columns.");
+                    var payloadOffset = rawFrameExport ? 5 : 6;
+                    if (rawFrameExport)
+                    {
+                        if (values.Length != 13)
+                            throw new InvalidDataException($"Actisense frame-export line {lineNumber} must contain eight data bytes.");
+                    }
+                    else if (!int.TryParse(values[5], NumberStyles.None, CultureInfo.InvariantCulture, out var declaredLength) ||
+                             declaredLength < 0 || declaredLength > 223 || values.Length - payloadOffset != declaredLength)
+                        throw new InvalidDataException($"Actisense text line {lineNumber} has an invalid byte count or a truncated payload.");
 
                     // Parse the record
-                    records.Add(CreateRecord(
+                    var record = CreateRecord(
                         timestamp: values[0],
                         priority: values[1],
                         pgn: values[2],
                         source: values[3],
                         destination: values[4],
-                        payloadBytes: values.Skip(6).Select(ParseHexByte).ToArray()));
+                        payloadBytes: values.Skip(payloadOffset).Select(ParseHexByte).ToArray());
+                    record.IsRawCanFrame = rawFrameExport;
+                    records.Add(record);
                 }
             }
 
             return records;
         }
 
-        public static List<Nmea2000Record> LoadActisenseEbl(string filePath, IProgress<FileLoadProgress>? progress = null)
+        public static List<Nmea2000Record> LoadActisenseEbl(string filePath, IProgress<FileLoadProgress>? progress = null,
+            ICollection<CaptureImportIssue>? importIssues = null)
         {
             progress?.Report(new FileLoadProgress
             {
@@ -297,7 +322,9 @@ namespace NMEA2000Analyzer
                 Percent = 10
             });
 
-            var frames = ActisenseEblParser.ParseFile(filePath);
+            var frames = ActisenseEblParser.ParseFile(filePath, out var issues);
+            foreach (var issue in issues)
+                importIssues?.Add(issue);
             var records = new List<Nmea2000Record>(frames.Count);
 
             foreach (var frame in frames)
@@ -361,6 +388,7 @@ namespace NMEA2000Analyzer
         public static List<Nmea2000Record> LoadPCANView(string filePath, IProgress<FileLoadProgress>? progress = null)
         {
             var records = new List<Nmea2000Record>(EstimateRecordCapacity(filePath, 56));
+            DateTime? captureStart = null;
 
             using (var reader = new StreamReader(filePath))
             {
@@ -378,10 +406,23 @@ namespace NMEA2000Analyzer
                         // Match log lines with PCAN-View format
                         var match = regex.Match(line);
 
-                        if (!match.Success) continue;
+                        if (!match.Success)
+                        {
+                            const string startMarker = ";$STARTTIME=";
+                            if (line.StartsWith(startMarker, StringComparison.Ordinal) &&
+                                double.TryParse(line[startMarker.Length..], NumberStyles.Float, CultureInfo.InvariantCulture, out var serialDate))
+                                captureStart = DateTime.FromOADate(serialDate);
+                            continue;
+                        }
 
                         // Extract data
-                        string timeOffset = match.Groups["timeOffset"].Value;
+                        var offsetMilliseconds = decimal.Parse(match.Groups["timeOffset"].Value, CultureInfo.InvariantCulture);
+                        var offsetTicks = checked((long)(offsetMilliseconds * TimeSpan.TicksPerMillisecond));
+                        // The header's OLE date is the recorded local clock, with no
+                        // timezone supplied. Keep that clock unzoned and add milliseconds.
+                        string timeOffset = captureStart.HasValue
+                            ? captureStart.Value.AddTicks(offsetTicks).ToString("o", CultureInfo.InvariantCulture)
+                            : ((decimal)offsetTicks / TimeSpan.TicksPerSecond).ToString("0.#######", CultureInfo.InvariantCulture);
                         string canIdHex = match.Groups["canId"].Value;
                         int dlc = int.Parse(match.Groups["dlc"].Value);
                         var dataBytes = match.Groups["data"].Value
@@ -391,7 +432,9 @@ namespace NMEA2000Analyzer
                             .ToArray();
 
                         int canId = int.Parse(canIdHex, NumberStyles.HexNumber);
-                        records.Add(CreateRecordFromCanFrame(timeOffset, canId, dataBytes));
+                        var record = CreateRecordFromCanFrame(timeOffset, canId, dataBytes);
+                        record.TimestampIsRelative = !captureStart.HasValue;
+                        records.Add(record);
                     }
                     catch (Exception ex)
                     {
@@ -619,7 +662,7 @@ namespace NMEA2000Analyzer
             };
         }
 
-        private static Nmea2000Record CreateRecordFromCanFrame(string? timestamp, int canId, byte[] payloadBytes)
+        internal static Nmea2000Record CreateRecordFromCanFrame(string? timestamp, int canId, byte[] payloadBytes)
         {
             var priority = (canId >> 26) & 0x7;
             var source = canId & 0xFF;

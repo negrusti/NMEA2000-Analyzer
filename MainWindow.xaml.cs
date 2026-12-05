@@ -1,4 +1,4 @@
-﻿using Microsoft.Win32;
+using Microsoft.Win32;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -44,20 +44,6 @@ namespace NMEA2000Analyzer
         private bool _pendingDefinitionsReload;
         private bool _distinctFilterEnabled;
         private readonly Dictionary<string, Brush> _highlightBackgroundsByPgn = new(StringComparer.Ordinal);
-        private static readonly HashSet<string> AlarmHistoryPgns = new(StringComparer.Ordinal)
-        {
-            "65288",
-            "65320",
-            "65361",
-            "126983",
-            "126984",
-            "126985",
-            "126986",
-            "126987",
-            "126988",
-            "130850",
-            "130856"
-        };
         private const string HeadingPgn = "127250";
         private const double HeadingJumpThresholdDegrees = 10.0;
 
@@ -102,6 +88,8 @@ namespace NMEA2000Analyzer
 
         private void MainWindow_Closed(object? sender, EventArgs e)
         {
+            _sshUiTimer?.Stop();
+            if (_sshCapture != null) _ = _sshCapture.StopAsync();
             _filterDebounceTimer.Stop();
             _definitionsReloadDebounceTimer.Stop();
 
@@ -140,6 +128,7 @@ namespace NMEA2000Analyzer
 
             public int LogSequenceNumber { get; set; }
             public string? Timestamp { get; set; }
+            public bool TimestampIsRelative { get; set; }
             public string Source { get; set; }
             public string Destination { get; set; }
             public string PGN { get; set; }
@@ -214,10 +203,10 @@ namespace NMEA2000Analyzer
         private class FastPacketMessage
         {
             public int TotalBytes { get; set; }
-            public int ReceivedByteCount { get; set; }
             public Dictionary<int, byte[]> Frames { get; set; } = new Dictionary<int, byte[]>();
             public Dictionary<int, Nmea2000Record> SourceRecordsBySequence { get; set; } = new Dictionary<int, Nmea2000Record>();
             public string? Timestamp { get; set; }
+            public bool TimestampIsRelative { get; set; }
             public string Source { get; set; }
             public string Destination { get; set; }
             public string PGN { get; set; }
@@ -253,7 +242,7 @@ namespace NMEA2000Analyzer
             public Dictionary<string, List<Nmea2000Record>> ByDestination { get; } = new(StringComparer.Ordinal);
         }
 
-        private readonly record struct FastPacketKey(string Source, string Destination, string Pgn);
+        private readonly record struct FastPacketKey(string Source, string Destination, string Pgn, int MessageSequence);
 
         private void SetWindowTitle(string? name = null, string? formatLabel = null)
         {
@@ -416,6 +405,26 @@ namespace NMEA2000Analyzer
             };
         }
 
+        public JsonObject ShowAlarmsWindowFromMcp()
+        {
+            if (_assembledData == null || !_assembledData.Any())
+            {
+                throw new InvalidOperationException("No assembled alarm data available.");
+            }
+
+            var entries = BuildAlarmHistory(_assembledData);
+            if (entries.Count > 0)
+            {
+                OpenAlarmsWindow(entries);
+            }
+
+            return new JsonObject
+            {
+                ["opened"] = entries.Count > 0,
+                ["entryCount"] = entries.Count
+            };
+        }
+
         public JsonObject GetFilterStateForMcp()
         {
             return new JsonObject
@@ -430,6 +439,7 @@ namespace NMEA2000Analyzer
 
         private async Task LoadFileAsync(string filePath)
         {
+            if (_sshCapture != null) await StopSshCaptureAsync();
             ClearData();
             LoadingProgressWindow? progressWindow = null;
 
@@ -452,7 +462,12 @@ namespace NMEA2000Analyzer
                     _assembledData,
                     result.FirstTimestamp,
                     result.LastTimestamp,
-                    filePath);
+                    filePath,
+                    result.ImportIssues);
+
+                ImportIssuesText.Text = result.ImportIssues.Count == 0 ? "" : $"{result.ImportIssues.Count:N0} capture import issues. Hover for details.";
+                ImportIssuesText.ToolTip = string.Join(Environment.NewLine, result.ImportIssues.Select(issue => $"Offset {issue.FileOffset}: {issue.Message}"));
+                ImportIssuesText.Visibility = result.ImportIssues.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
 
                 UpdateTimestampRange(result.FirstTimestamp, result.LastTimestamp);
                 RefreshGridView();
@@ -629,7 +644,7 @@ namespace NMEA2000Analyzer
             if (_Data != null)
             {
                 ApplyHighlights(_Data);
-                _assembledData = AssembleFrames(_Data);
+                _assembledData = _sshCapture != null ? RebuildSshAssembly() : AssembleFrames(_Data);
                 ApplyHighlights(_assembledData);
                 GenerateDeviceInfo(_assembledData);
                 UpdateSrcDevices(_Data);
@@ -656,6 +671,11 @@ namespace NMEA2000Analyzer
 
         private void RefreshActiveDataSessionAfterDefinitionReload()
         {
+            if (_sshCapture != null)
+            {
+                SetSshLiveSource();
+                return;
+            }
             var session = ActiveDataSessionService.GetCurrent();
             if (session == null)
             {
@@ -669,7 +689,8 @@ namespace NMEA2000Analyzer
                 _assembledData ?? session.AssembledRecords,
                 session.FirstTimestamp,
                 session.LastTimestamp,
-                session.SourcePath);
+                session.SourcePath,
+                session.ImportIssues);
         }
 
         private void EnsureLocalDefinitionsWatcher()
@@ -821,6 +842,7 @@ namespace NMEA2000Analyzer
 
         private async void RecordMenuItem_ClickAsync(object sender, RoutedEventArgs e)
         {
+            if (_sshCapture != null) await StopSshCaptureAsync();
             if (PCAN.StartCapture())
             {
                 ClearData();
@@ -868,8 +890,9 @@ namespace NMEA2000Analyzer
 
         }
 
-        private void ActisenseCaptureMenuItem_Click(object sender, RoutedEventArgs e)
+        private async void ActisenseCaptureMenuItem_Click(object sender, RoutedEventArgs e)
         {
+            if (_sshCapture != null) await StopSshCaptureAsync();
             var detectedPort = ActisenseSerialCapture.AutoDetectPort();
             if (string.IsNullOrWhiteSpace(detectedPort))
             {
@@ -930,8 +953,9 @@ namespace NMEA2000Analyzer
             RefreshGridView();
         }
 
-        private void ActisenseDllCaptureMenuItem_Click(object sender, RoutedEventArgs e)
+        private async void ActisenseDllCaptureMenuItem_Click(object sender, RoutedEventArgs e)
         {
+            if (_sshCapture != null) await StopSshCaptureAsync();
             if (!ActisenseDllCapture.IsAvailable())
             {
                 MessageBox.Show(
@@ -991,8 +1015,9 @@ namespace NMEA2000Analyzer
             RefreshGridView();
         }
 
-        private void MastervoltCaptureMenuItem_Click(object sender, RoutedEventArgs e)
+        private async void MastervoltCaptureMenuItem_Click(object sender, RoutedEventArgs e)
         {
+            if (_sshCapture != null) await StopSshCaptureAsync();
             var detectedDevicePath = MastervoltHidCapture.AutoDetectDevicePath();
             if (string.IsNullOrWhiteSpace(detectedDevicePath))
             {
@@ -1074,6 +1099,11 @@ namespace NMEA2000Analyzer
 
         private void RefreshFilterView()
         {
+            if (_sshCapture != null)
+            {
+                RefreshSshFilterView();
+                return;
+            }
             var sourceData = GetActiveBaseData();
             if (sourceData == null)
             {
@@ -1295,7 +1325,15 @@ namespace NMEA2000Analyzer
             var defIndex = MatchDataAgainstLookup(record.PayloadBytes, pgn);
             if (defIndex != null)
             {
-                record.Description = ((App)Application.Current).CanboatRoot.PGNs[defIndex.Value].Description;
+                // Same precedence as DecodeRecord: an embedded Seatalk1 datagram is named by
+                // the Seatalk1 decoder unless the matched definition is marked to win over it.
+                // Otherwise commands without their own definition (e.g. 0x9C) took the generic
+                // 0x1EF00 fallback's description while the decode showed the Seatalk1 command.
+                var definition = ((App)Application.Current).CanboatRoot.PGNs[defIndex.Value];
+                record.Description = (pgn != 126720 || definition.PreferOverSeatalk1Decoder
+                        ? null
+                        : Seatalk1Parser.TryGetEmbeddedSeatalk1Description(record.PayloadBytes))
+                    ?? definition.Description;
                 record.PGNListIndex = defIndex;
             }
             else if (Globals.PGNListLookup.Contains(pgn))
@@ -1310,154 +1348,115 @@ namespace NMEA2000Analyzer
         
         internal static List<Nmea2000Record> AssembleFrames(List<Nmea2000Record> records)
         {
-            var assembledRecords = new List<Nmea2000Record>(records.Count);
-            var activeMessages = new Dictionary<FastPacketKey, FastPacketMessage>(Math.Max(256, records.Count / 8)); // Track in-progress multi-frame messages
+            var assembler = new IncrementalFrameAssembler();
+            return assembler.Append(records);
+        }
 
-            int RowNumber = 0;
-            foreach (var record in records)
+        internal sealed class IncrementalFrameAssembler
+        {
+            private readonly Dictionary<FastPacketKey, FastPacketMessage> _activeMessages = new();
+            private readonly bool _separateRows;
+            private int _nextRow;
+
+            public IncrementalFrameAssembler(bool separateRows = false) => _separateRows = separateRows;
+
+            public List<Nmea2000Record> Append(IEnumerable<Nmea2000Record> records)
             {
-                int pgn = Convert.ToInt32(record.PGN);
-
-                if (Globals.UniquePGNs.TryGetValue(pgn, out Canboat.Pgn pgnDefinition))
+                var assembledRecords = new List<Nmea2000Record>();
+                foreach (var raw in records)
                 {
-                    if (pgnDefinition.Type == "Fast")
+                    int pgn = Convert.ToInt32(raw.PGN);
+                    Nmea2000Record? record;
+                    if (Globals.UniquePGNs.TryGetValue(pgn, out var definition) && definition.Type == "Fast")
                     {
-                        var messageKey = new FastPacketKey(record.Source, record.Destination, record.PGN);
-                        var assembled = ProcessFastPacketFrame(messageKey, record, activeMessages, assembledRecords);
-
-                        if (assembled != null)
-                        {
-                            assembled.LogSequenceNumber = RowNumber;
-                            RefreshRecordDefinition(assembled);
-                            assembledRecords.Add(assembled);
-                            RowNumber++;
-                        }
+                        var key = new FastPacketKey(raw.Source, raw.Destination, raw.PGN,
+                            raw.PayloadBytes.Length == 0 ? 0 : raw.PayloadBytes[0] >> 5);
+                        record = ProcessFastPacketFrame(key, raw, _activeMessages);
                     }
                     else
                     {
-                        record.LogSequenceNumber = RowNumber;
-                        RefreshRecordDefinition(record);
-                        assembledRecords.Add(record);
-                        RowNumber++;
+                        // Live raw rows keep their own stable sequence numbers.
+                        record = _separateRows ? new Nmea2000Record
+                        {
+                            Timestamp = raw.Timestamp, TimestampIsRelative = raw.TimestampIsRelative, Source = raw.Source, Destination = raw.Destination,
+                            PGN = raw.PGN, Priority = raw.Priority, PayloadBytes = raw.PayloadBytes,
+                            IsRawCanFrame = raw.IsRawCanFrame, SourceRecords = new[] { raw }
+                        } : raw;
                     }
-                }
-                else
-                {
-                    // Unknown PGN - treat as single-frame
-                    record.LogSequenceNumber = RowNumber;
-                    record.Description = "Unknown PGN";
-                    record.Type = "Unknown";
+                    if (record == null) continue;
+                    record.LogSequenceNumber = _nextRow++;
+                    RefreshRecordDefinition(record);
                     assembledRecords.Add(record);
-                    RowNumber++;
                 }
+                return assembledRecords;
             }
-
-            return assembledRecords;
         }
 
 
         private static Nmea2000Record? ProcessFastPacketFrame(
             FastPacketKey messageKey,
             Nmea2000Record frame,
-            Dictionary<FastPacketKey, FastPacketMessage> activeMessages,
-            List<Nmea2000Record> assembledRecords)
+            Dictionary<FastPacketKey, FastPacketMessage> activeMessages)
         {
             var frameData = frame.PayloadBytes;
-            if (frameData.Length == 0)
+            if (frameData.Length == 0 || frameData.Length > 8)
             {
                 return null;
             }
 
-            int sequenceNumber = frameData[0] & 0x1F;
-
-            // Check if this is the start of a new multi-frame message
-            if (!activeMessages.ContainsKey(messageKey))
+            int frameIndex = frameData[0] & 0x1F;
+            if (frameIndex == 0)
             {
-                if (sequenceNumber == 0)
-                {
-                    // First frame: Extract TotalBytes from the second byte (ISO-TP header)
-                    if (frameData.Length < 2)
-                    {
-                        return null;
-                    }
-
-                    int totalBytes = frameData[1];
-
-                    if (totalBytes == 0)
-                    {
-                        Debug.WriteLine($"Invalid TotalBytes for {messageKey}. Skipping.");
-                        return null; // Skip invalid messages
-                    }
-
-                    activeMessages[messageKey] = new FastPacketMessage
-                    {
-                        TotalBytes = totalBytes,
-                        Frames = new Dictionary<int, byte[]>(),
-                        SourceRecordsBySequence = new Dictionary<int, Nmea2000Record>(),
-                        Source = frame.Source,
-                        Destination = frame.Destination,
-                        PGN = frame.PGN,
-                        Priority = frame.Priority,
-                        Timestamp = frame.Timestamp
-                    };
-
-                    // Debug.WriteLine($"Started new message for {messageKey}: TotalBytes = {totalBytes}");
-                }
-                else
-                {
-                    // If the first frame hasn't been received yet, skip this frame
-                    Debug.WriteLine($"First frame missing for {messageKey}. Skipping frame {sequenceNumber}.");
-                    return null;
-                }
-            }
-
-            // Add or update the frame in the message
-            var message = activeMessages[messageKey];
-            if (!message.Frames.ContainsKey(sequenceNumber))
-            {
-                byte[] framePayload;
-
-                if (sequenceNumber == 0)
-                {
-                    // For the first frame, skip the ISO-TP header (first two bytes)
-                    framePayload = frameData.Skip(2).ToArray();
-                }
-                else
-                {
-                    // For subsequent frames, skip only the first byte (ISO-TP continuation header)
-                    framePayload = frameData.Skip(1).ToArray();
-                }
-
-                message.Frames[sequenceNumber] = framePayload;
-                message.SourceRecordsBySequence[sequenceNumber] = frame;
-                message.ReceivedByteCount += framePayload.Length;
-                //Debug.WriteLine($"Added frame {sequenceNumber} to {messageKey}: {string.Join(" ", framePayload)}");
-            }
-            else
-            {
-                Debug.WriteLine($"Duplicate frame {sequenceNumber} for {messageKey}. Ignoring.");
-            }
-
-            //Debug.WriteLine($"Message {messageKey}, TotalBytes = {message.TotalBytes}");
-
-            // Calculate the total number of bytes received so far
-            int receivedBytes = message.Frames.Values.Sum(f => f.Length);
-
-            // Check if the message is complete
-            if (message.TotalBytes > 0 && receivedBytes >= message.TotalBytes)
-            {
-                // Assemble the full message
-                var fullMessage = message.Frames.OrderBy(f => f.Key) // Order frames by sequence number
-                                                .SelectMany(f => f.Value) // Concatenate all frame data
-                                                .Take(message.TotalBytes) // Take only the required number of bytes
-                                                .ToArray();
-
-                //Debug.WriteLine($"Assembled message for {messageKey}: {string.Join(" ", fullMessage)}");
-
-                // Remove the completed message from activeMessages
+                // A sequence number wraps after eight messages. Always replace its old,
+                // possibly incomplete state when a new start frame arrives.
                 activeMessages.Remove(messageKey);
+                if (frameData.Length < 2 || frameData[1] == 0 || frameData[1] > 223)
+                    return null;
+                activeMessages[messageKey] = new FastPacketMessage
+                {
+                    TotalBytes = frameData[1],
+                    Source = frame.Source,
+                    Destination = frame.Destination,
+                    PGN = frame.PGN,
+                    Priority = frame.Priority,
+                    Timestamp = frame.Timestamp,
+                    TimestampIsRelative = frame.TimestampIsRelative
+                };
+            }
 
-                // Add the assembled message to the final records
+            if (!activeMessages.TryGetValue(messageKey, out var message))
+                return null;
+
+            int payloadOffset = frameIndex == 0 ? 0 : 6 + (frameIndex - 1) * 7;
+            int headerLength = frameIndex == 0 ? 2 : 1;
+            int requiredBytes = Math.Min(frameIndex == 0 ? 6 : 7, message.TotalBytes - payloadOffset);
+            if (requiredBytes <= 0 || frameData.Length - headerLength < requiredBytes)
+            {
+                activeMessages.Remove(messageKey);
+                return null;
+            }
+
+            var framePayload = frameData.AsSpan(headerLength, requiredBytes).ToArray();
+            if (message.Frames.TryGetValue(frameIndex, out var previous))
+            {
+                // Identical retransmissions are harmless; conflicting fragments cannot
+                // establish a unique payload and must not silently select either value.
+                if (!previous.AsSpan().SequenceEqual(framePayload))
+                    activeMessages.Remove(messageKey);
+                return null;
+            }
+
+            message.Frames[frameIndex] = framePayload;
+            message.SourceRecordsBySequence[frameIndex] = frame;
+            int lastIndex = message.TotalBytes <= 6 ? 0 : (message.TotalBytes - 6 + 6) / 7;
+
+            // Every index has an exact wire position. Byte totals alone can appear
+            // complete even when an intermediate fragment is missing.
+            if (message.Frames.Count == lastIndex + 1)
+            {
+                var fullMessage = message.Frames.OrderBy(f => f.Key)
+                    .SelectMany(f => f.Value).ToArray();
+                activeMessages.Remove(messageKey);
                 return new Nmea2000Record
                 {
                     Source = message.Source,
@@ -1470,7 +1469,8 @@ namespace NMEA2000Analyzer
                         .Select(item => item.Value)
                         .ToList(),
                     Type = "Fast",
-                    Timestamp = message.Timestamp
+                    Timestamp = message.Timestamp,
+                    TimestampIsRelative = message.TimestampIsRelative
                 };
             }
             return null;
@@ -1628,13 +1628,28 @@ namespace NMEA2000Analyzer
                 return;
             }
 
-            var entries = BuildAlarmHistory(_assembledData);
+            List<AlarmHistoryEntry> entries;
+            try
+            {
+                entries = BuildAlarmHistory(_assembledData);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException)
+            {
+                MessageBox.Show(ex.Message, "Alarms", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             if (entries.Count == 0)
             {
                 MessageBox.Show("No alarm or alert history was found in the loaded capture.", "Alarms", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
+            OpenAlarmsWindow(entries);
+        }
+
+        private void OpenAlarmsWindow(List<AlarmHistoryEntry> entries)
+        {
             var window = new AlarmsWindow(entries, ShowAlarmPacket, GetActiveWindowTitleSuffix())
             {
                 Owner = this
@@ -1956,103 +1971,7 @@ namespace NMEA2000Analyzer
 
         private List<AlarmHistoryEntry> BuildAlarmHistory(IEnumerable<Nmea2000Record> records)
         {
-            var entries = new List<AlarmHistoryEntry>();
-            var alertTextByKey = new Dictionary<string, string>(StringComparer.Ordinal);
-            var simnetMessageByKey = new Dictionary<string, string>(StringComparer.Ordinal);
-            var alarmRecords = records
-                .Where(IsAlarmHistoryRecord)
-                .OrderBy(record => TryParseAlarmTimestamp(record.Timestamp ?? string.Empty))
-                .ThenBy(record => record.LogSequenceNumber)
-                .ToList();
-            var activeAlarmStates = new HashSet<string>(StringComparer.Ordinal);
-
-            foreach (var record in alarmRecords)
-            {
-                var decoded = TryDecodeRecord(record);
-                if (decoded == null)
-                {
-                    continue;
-                }
-
-                var fields = ExtractDecodedFields(decoded);
-                if (record.PGN == "126985")
-                {
-                    var alertKey = BuildAlertKey(fields);
-                    var alertText = FirstNonEmpty(
-                        GetField(fields, "Alert Text Description"),
-                        GetField(fields, "Alert Location Text Description"));
-
-                    if (!string.IsNullOrWhiteSpace(alertKey) && !string.IsNullOrWhiteSpace(alertText))
-                    {
-                        alertTextByKey[alertKey] = alertText;
-                    }
-                }
-                else if (record.PGN == "130856")
-                {
-                    var simnetKey = BuildSimnetAlarmKey(fields);
-                    var messageText = GetField(fields, "Text");
-
-                    if (!string.IsNullOrWhiteSpace(simnetKey) && !string.IsNullOrWhiteSpace(messageText))
-                    {
-                        simnetMessageByKey[simnetKey] = messageText;
-                    }
-                }
-            }
-
-            foreach (var record in alarmRecords)
-            {
-                var decoded = TryDecodeRecord(record);
-                if (decoded == null)
-                {
-                    continue;
-                }
-
-                var fields = ExtractDecodedFields(decoded);
-                var alarmKey = BuildAlarmHistoryKey(record, fields, alertTextByKey, simnetMessageByKey);
-                var alarmEvent = ClassifyAlarmEvent(record, fields);
-                var include = ShouldIncludeAlarmHistoryEntry(alarmKey, alarmEvent, activeAlarmStates);
-
-                if (!include)
-                {
-                    continue;
-                }
-
-                entries.Add(new AlarmHistoryEntry
-                {
-                    SequenceNumber = record.LogSequenceNumber,
-                    Timestamp = record.Timestamp ?? string.Empty,
-                    Source = record.Source ?? string.Empty,
-                    Device = record.DeviceInfo ?? string.Empty,
-                    Pgn = record.PGN ?? string.Empty,
-                    Event = alarmEvent,
-                    Alarm = BuildAlarmLabel(record, fields, alertTextByKey, simnetMessageByKey),
-                    Details = BuildAlarmDetails(record, fields)
-                });
-            }
-
-            return entries
-                .OrderBy(entry => TryParseAlarmTimestamp(entry.Timestamp))
-                .ThenBy(entry => entry.Source, StringComparer.Ordinal)
-                .ToList();
-        }
-
-        private static bool IsAlarmHistoryRecord(Nmea2000Record record)
-        {
-            if (!AlarmHistoryPgns.Contains(record.PGN))
-            {
-                return false;
-            }
-
-            if (record.PGN != "65320")
-            {
-                return true;
-            }
-
-            // PGN 65320 is proprietary: include only the recovered Simnet report form.
-            var payload = record.PayloadBytes;
-            return payload.Length == 8 &&
-                ((payload[0] | (payload[1] << 8)) & 0xE7FF) == (0x8000 | 1857) &&
-                payload[3] == 0xFC;
+            return AlarmHistory.Build(records, AlarmHistory.LoadConfig());
         }
 
         private List<AnomalyEntry> BuildHeadingAnomalies(IEnumerable<Nmea2000Record> records)
@@ -2096,41 +2015,6 @@ namespace NMEA2000Analyzer
             }
 
             return entries;
-        }
-
-        private static bool ShouldIncludeAlarmHistoryEntry(string alarmKey, string alarmEvent, ISet<string> activeAlarmStates)
-        {
-            if (string.IsNullOrWhiteSpace(alarmKey))
-            {
-                return true;
-            }
-
-            switch (alarmEvent)
-            {
-                case "Triggered":
-                    activeAlarmStates.Add(alarmKey);
-                    return true;
-                case "Cleared":
-                    if (!activeAlarmStates.Contains(alarmKey))
-                    {
-                        return false;
-                    }
-
-                    activeAlarmStates.Remove(alarmKey);
-                    return true;
-                case "Suppressed":
-                case "Acknowledged":
-                case "Silenced":
-                    if (activeAlarmStates.Contains(alarmKey))
-                    {
-                        return true;
-                    }
-
-                    activeAlarmStates.Add(alarmKey);
-                    return true;
-                default:
-                    return true;
-            }
         }
 
         private bool TryGetSupportedPgnLists(int address, out IReadOnlyList<int> transmitPgns, out IReadOnlyList<int> receivePgns)
@@ -2211,45 +2095,12 @@ namespace NMEA2000Analyzer
 
         private JsonObject? TryDecodeRecord(Nmea2000Record record)
         {
-            try
-            {
-                if (Seatalk1Parser.TryDecodeEmbeddedSeatalk1(record.PGN, record.PayloadBytes) is { } seatalk1Decode)
-                {
-                    return seatalk1Decode;
-                }
-
-                if (record.PGNListIndex.HasValue)
-                {
-                    return DecodePgnData(record.PayloadBytes, ((App)Application.Current).CanboatRoot.PGNs[record.PGNListIndex.Value]);
-                }
-
-                var pgnDefinition = ((App)Application.Current).CanboatRoot.PGNs.FirstOrDefault(q => q.PGN.ToString(CultureInfo.InvariantCulture) == record.PGN);
-                return pgnDefinition == null ? null : DecodePgnData(record.PayloadBytes, pgnDefinition);
-            }
-            catch
-            {
-                return null;
-            }
+            return PgnDefinitions.DecodeRecord(record);
         }
 
         private Canboat.Pgn? ResolveDefinitionForRecord(Nmea2000Record record)
         {
-            var canboatRoot = ((App)Application.Current).CanboatRoot;
-            if (canboatRoot == null)
-            {
-                return null;
-            }
-
-            if (record.PGNListIndex.HasValue &&
-                record.PGNListIndex.Value >= 0 &&
-                record.PGNListIndex.Value < canboatRoot.PGNs.Count)
-            {
-                return canboatRoot.PGNs[record.PGNListIndex.Value];
-            }
-
-            return int.TryParse(record.PGN, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pgn)
-                ? canboatRoot.PGNs.FirstOrDefault(candidate => candidate.PGN == pgn)
-                : null;
+            return PgnDefinitions.ResolveRecordDefinition(record);
         }
 
         private static PgnDefinitionEditorWindow.MatchSuggestion? CreateMatchSuggestion(Nmea2000Record record)
@@ -2272,7 +2123,7 @@ namespace NMEA2000Analyzer
             };
         }
 
-        private static Dictionary<string, string> ExtractDecodedFields(JsonObject decoded)
+        internal static Dictionary<string, string> ExtractDecodedFields(JsonObject decoded)
         {
             var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             ExtractFieldArray(result, decoded["Fields"] as JsonArray);
@@ -2316,210 +2167,6 @@ namespace NMEA2000Analyzer
             return fields.TryGetValue(fieldName, out var value) ? value : string.Empty;
         }
 
-        private static string BuildAlertKey(IReadOnlyDictionary<string, string> fields)
-        {
-            return string.Join("|", new[]
-            {
-                GetField(fields, "Alert Type"),
-                GetField(fields, "Alert Category"),
-                GetField(fields, "Alert System"),
-                GetField(fields, "Alert Sub-System"),
-                GetField(fields, "Alert ID"),
-                GetField(fields, "Alert Occurrence Number")
-            });
-        }
-
-        private static string BuildSimnetAlarmKey(IReadOnlyDictionary<string, string> fields)
-        {
-            return string.Join("|", new[]
-            {
-                GetField(fields, "Address"),
-                GetField(fields, "Alarm"),
-                GetField(fields, "Message ID")
-            });
-        }
-
-        private static string BuildAlarmHistoryKey(
-            Nmea2000Record record,
-            IReadOnlyDictionary<string, string> fields,
-            IReadOnlyDictionary<string, string> alertTextByKey,
-            IReadOnlyDictionary<string, string> simnetMessageByKey)
-        {
-            var source = record.Source ?? string.Empty;
-
-            return record.PGN switch
-            {
-                "65320" => string.Join("|", new[]
-                {
-                    source,
-                    record.PGN,
-                    GetField(fields, "Alarm Source Address"),
-                    record.PayloadBytes[2].ToString(CultureInfo.InvariantCulture)
-                }),
-                "65288" or "65361" => string.Join("|", new[]
-                {
-                    source,
-                    record.PGN ?? string.Empty,
-                    GetField(fields, "Alarm Group"),
-                    GetField(fields, "Alarm ID")
-                }),
-                "126983" or "126984" or "126985" or "126986" or "126987" or "126988" => string.Join("|", new[]
-                {
-                    source,
-                    "12698x",
-                    BuildAlertKey(fields),
-                    BuildAlertLabel(fields, alertTextByKey)
-                }),
-                "130850" or "130856" => string.Join("|", new[]
-                {
-                    source,
-                    "13085x",
-                    BuildSimnetAlarmKey(fields),
-                    BuildAlarmLabel(record, fields, alertTextByKey, simnetMessageByKey)
-                }),
-                _ => string.Join("|", new[]
-                {
-                    source,
-                    record.PGN ?? string.Empty,
-                    BuildAlarmLabel(record, fields, alertTextByKey, simnetMessageByKey)
-                })
-            };
-        }
-
-        private static string BuildAlarmLabel(
-            Nmea2000Record record,
-            IReadOnlyDictionary<string, string> fields,
-            IReadOnlyDictionary<string, string> alertTextByKey,
-            IReadOnlyDictionary<string, string> simnetMessageByKey)
-        {
-            return record.PGN switch
-            {
-                "65320" => JoinNonEmpty(" - ", "Simnet",
-                    FirstNonEmpty(GetField(fields, "Alarm Category"), GetField(fields, "Alarm Category (Raw)"))),
-                "65288" => JoinNonEmpty(" - ",
-                    GetField(fields, "Alarm Group"),
-                    GetField(fields, "Alarm ID")),
-                "65361" => JoinNonEmpty(" - ",
-                    "Silence",
-                    GetField(fields, "Alarm Group"),
-                    GetField(fields, "Alarm ID")),
-                "126983" or "126984" or "126985" or "126986" or "126987" or "126988" =>
-                    BuildAlertLabel(fields, alertTextByKey),
-                "130850" => JoinNonEmpty(" - ",
-                    GetField(fields, "Alarm"),
-                    FirstNonEmpty(
-                        LookupOrEmpty(simnetMessageByKey, BuildSimnetAlarmKey(fields)),
-                        GetField(fields, "Message ID"))),
-                "130856" => FirstNonEmpty(
-                    GetField(fields, "Text"),
-                    JoinNonEmpty(" - ", "Simnet Alarm Message", GetField(fields, "Message ID"))),
-                _ => record.Description ?? string.Empty
-            };
-        }
-
-        private static string BuildAlertLabel(
-            IReadOnlyDictionary<string, string> fields,
-            IReadOnlyDictionary<string, string> alertTextByKey)
-        {
-            var alertKey = BuildAlertKey(fields);
-            var text = LookupOrEmpty(alertTextByKey, alertKey);
-
-            return FirstNonEmpty(
-                text,
-                JoinNonEmpty(" - ",
-                    GetField(fields, "Alert Type"),
-                    GetField(fields, "Alert Category"),
-                    JoinNonEmpty("/",
-                        GetField(fields, "Alert System"),
-                        GetField(fields, "Alert Sub-System"),
-                        GetField(fields, "Alert ID"))));
-        }
-
-        private static string BuildAlarmDetails(Nmea2000Record record, IReadOnlyDictionary<string, string> fields)
-        {
-            return record.PGN switch
-            {
-                "65320" => JoinNonEmpty("; ",
-                    GetField(fields, "Alarm Status"),
-                    ValueWithLabel("Alarm Source", GetField(fields, "Alarm Source Address")),
-                    ValueWithLabel("Byte 3 (Raw)", GetField(fields, "Alarm Control (Raw)"))),
-                "65288" => JoinNonEmpty("; ",
-                    GetField(fields, "Alarm Status"),
-                    ValueWithLabel("Priority", GetField(fields, "Alarm Priority"))),
-                "65361" => "Silence request",
-                "126983" => JoinNonEmpty("; ",
-                    ValueWithLabel("State", GetField(fields, "Alert State")),
-                    ValueWithLabel("Ack", GetField(fields, "Acknowledge Status")),
-                    ValueWithLabel("Silence", GetField(fields, "Temporary Silence Status")),
-                    ValueWithLabel("Escalation", GetField(fields, "Escalation Status")),
-                    ValueWithLabel("Trigger", GetField(fields, "Trigger Condition")),
-                    ValueWithLabel("Threshold", GetField(fields, "Threshold Status"))),
-                "126984" => JoinNonEmpty("; ",
-                    ValueWithLabel("Response", GetField(fields, "Response Command")),
-                    ValueWithLabel("Occurrence", GetField(fields, "Alert Occurrence Number"))),
-                "126985" => JoinNonEmpty("; ",
-                    GetField(fields, "Alert Text Description"),
-                    GetField(fields, "Alert Location Text Description")),
-                "126986" => JoinNonEmpty("; ",
-                    ValueWithLabel("Control", GetField(fields, "Alert Control")),
-                    ValueWithLabel("User Assignment", GetField(fields, "User Defined Alert Assignment")),
-                    ValueWithLabel("Reactivation", GetField(fields, "Reactivation Period")),
-                    ValueWithLabel("Silence Period", GetField(fields, "Temporary Silence Period")),
-                    ValueWithLabel("Escalation Period", GetField(fields, "Escalation Period"))),
-                "126987" => JoinNonEmpty("; ",
-                    ValueWithLabel("Parameter", GetField(fields, "Parameter Number")),
-                    ValueWithLabel("Method", GetField(fields, "Trigger Method")),
-                    ValueWithLabel("Threshold", GetField(fields, "Threshold Level"))),
-                "126988" => JoinNonEmpty("; ",
-                    ValueWithLabel("Parameter", GetField(fields, "Value Parameter Number")),
-                    ValueWithLabel("Value", GetField(fields, "Value Data"))),
-                "130850" => JoinNonEmpty("; ",
-                    ValueWithLabel("Alarm", GetField(fields, "Alarm")),
-                    ValueWithLabel("Message ID", GetField(fields, "Message ID"))),
-                "130856" => GetField(fields, "Text"),
-                _ => string.Empty
-            };
-        }
-
-        private static string ClassifyAlarmEvent(Nmea2000Record record, IReadOnlyDictionary<string, string> fields)
-        {
-            var lowerAlertState = GetField(fields, "Alert State").ToLowerInvariant();
-            var lowerSilence = GetField(fields, "Temporary Silence Status").ToLowerInvariant();
-            var lowerAck = GetField(fields, "Acknowledge Status").ToLowerInvariant();
-            var lowerResponse = GetField(fields, "Response Command").ToLowerInvariant();
-            var lowerSeatalkStatus = GetField(fields, "Alarm Status").ToLowerInvariant();
-
-            return record.PGN switch
-            {
-                "65320" when record.PayloadBytes.Length == 8 && record.PayloadBytes[4] == 0xFE => "Triggered",
-                "65320" => "Status",
-                "65288" when lowerSeatalkStatus.Contains("not met") || lowerSeatalkStatus.Contains("inactive") => "Cleared",
-                "65288" => "Triggered",
-                "65361" => "Silenced",
-                "126983" when lowerSilence.Contains("silence") && !lowerSilence.Contains("not") => "Silenced",
-                "126983" when lowerAck.Contains("acknowledged") => "Acknowledged",
-                "126983" when lowerAlertState.Contains("normal") || lowerAlertState.Contains("inactive") || lowerAlertState.Contains("cleared") => "Cleared",
-                "126983" => "Triggered",
-                "126984" when lowerResponse.Contains("suppress") => "Suppressed",
-                "126984" when lowerResponse.Contains("silence") => "Silenced",
-                "126984" when lowerResponse.Contains("ack") => "Acknowledged",
-                "126984" when lowerResponse.Contains("clear") || lowerResponse.Contains("reset") => "Cleared",
-                "126984" => "Response",
-                "126985" => "Text",
-                "126986" => "Configured",
-                "126987" => "Threshold",
-                "126988" => "Value",
-                "130850" => "Triggered",
-                "130856" => "Message",
-                _ => record.Description ?? "Alarm"
-            };
-        }
-
-        private static string LookupOrEmpty(IReadOnlyDictionary<string, string> map, string key)
-        {
-            return string.IsNullOrWhiteSpace(key) ? string.Empty : map.TryGetValue(key, out var value) ? value : string.Empty;
-        }
-
         private static string FirstNonEmpty(params string[] values)
         {
             return values.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? string.Empty;
@@ -2533,31 +2180,6 @@ namespace NMEA2000Analyzer
         private static string ValueWithLabel(string label, string value)
         {
             return string.IsNullOrWhiteSpace(value) ? string.Empty : $"{label}: {value}";
-        }
-
-        private static DateTimeOffset? TryParseAlarmTimestamp(string timestamp)
-        {
-            if (string.IsNullOrWhiteSpace(timestamp))
-            {
-                return null;
-            }
-
-            if (DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var absolute))
-            {
-                return absolute;
-            }
-
-            if (double.TryParse(timestamp, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-            {
-                return DateTimeOffset.UnixEpoch.AddSeconds(seconds);
-            }
-
-            if (TimeSpan.TryParse(timestamp, CultureInfo.InvariantCulture, out var relative))
-            {
-                return DateTimeOffset.UnixEpoch.Add(relative);
-            }
-
-            return null;
         }
 
         private static bool TryGetHeadingDegrees(Nmea2000Record record, out double headingDegrees)
@@ -2693,31 +2315,7 @@ namespace NMEA2000Analyzer
 
         private static DateTimeOffset? TryGetRecordTimestamp(Nmea2000Record record)
         {
-            if (string.IsNullOrWhiteSpace(record.Timestamp))
-            {
-                return null;
-            }
-
-            if (double.TryParse(record.Timestamp, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-            {
-                var wholeSeconds = Math.Truncate(seconds);
-                var fractionalSeconds = seconds - wholeSeconds;
-                return DateTimeOffset.UnixEpoch
-                    .AddSeconds(wholeSeconds)
-                    .AddTicks((long)Math.Round(fractionalSeconds * TimeSpan.TicksPerSecond));
-            }
-
-            if (DateTimeOffset.TryParse(record.Timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp))
-            {
-                return timestamp;
-            }
-
-            if (TimeSpan.TryParse(record.Timestamp, CultureInfo.InvariantCulture, out var timeSpan))
-            {
-                return DateTimeOffset.UnixEpoch.Add(timeSpan);
-            }
-
-            return null;
+            return CaptureTimestamp.ForComparison(record.Timestamp);
         }
 
         private static string FormatBps(double? bytesPerSecond)
@@ -2729,6 +2327,10 @@ namespace NMEA2000Analyzer
 
         private void ClearData()
         {
+            SshCaptureBar.Visibility = Visibility.Collapsed;
+            ImportIssuesText.Text = "";
+            ImportIssuesText.ToolTip = null;
+            ImportIssuesText.Visibility = Visibility.Collapsed;
             // Clear data collections
             _Data?.Clear();
             _assembledData?.Clear();
@@ -2851,25 +2453,10 @@ namespace NMEA2000Analyzer
 
         private static double GetCandumpTimestamp(Nmea2000Record record, int exportIndex)
         {
-            if (!string.IsNullOrWhiteSpace(record.Timestamp))
-            {
-                if (double.TryParse(record.Timestamp, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-                {
-                    return seconds;
-                }
-
-                if (DateTimeOffset.TryParse(record.Timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp))
-                {
-                    return timestamp.ToUnixTimeMilliseconds() / 1000.0;
-                }
-
-                if (TimeSpan.TryParse(record.Timestamp, CultureInfo.InvariantCulture, out var timeSpan))
-                {
-                    return timeSpan.TotalSeconds;
-                }
-            }
-
-            return exportIndex * 0.001;
+            var timestamp = CaptureTimestamp.ForComparison(record.Timestamp);
+            return timestamp.HasValue
+                ? (timestamp.Value - DateTimeOffset.UnixEpoch).TotalSeconds
+                : exportIndex * 0.001;
         }
 
         private static string FormatCandumpLine(double timestamp, uint canId, IEnumerable<byte> payload)
@@ -3174,20 +2761,25 @@ namespace NMEA2000Analyzer
         // Timestamp range in the footer bar 
         private void UpdateTimestampRange(DateTimeOffset? firstTimestamp, DateTimeOffset? lastTimestamp)
         {
-            if (!firstTimestamp.HasValue || !lastTimestamp.HasValue)
+            if (firstTimestamp.HasValue && lastTimestamp.HasValue)
             {
-                TimestampRangeText.Text = _Data == null || !_Data.Any()
-                    ? "No data loaded"
-                    : "No valid timestamps found";
+                TimestampRangeText.Text = $"Timestamp Range: {firstTimestamp.Value:yyyy-MM-dd HH:mm:ss.fffffff} - {lastTimestamp.Value:yyyy-MM-dd HH:mm:ss.fffffff} ({(lastTimestamp.Value - firstTimestamp.Value):c})";
                 return;
             }
-
-            TimestampRangeText.Text = $"Timestamp Range: {firstTimestamp.Value:G} - {lastTimestamp.Value:G}";
+            var bounds = CaptureTimestamp.GetBounds(_Data ?? Enumerable.Empty<Nmea2000Record>());
+            TimestampRangeText.Text = bounds.First.HasValue && bounds.Last.HasValue
+                ? $"Elapsed Range: {bounds.First.Value.Format()} - {bounds.Last.Value.Format()} ({(bounds.Last.Value.Value - bounds.First.Value.Value):c})"
+                : _Data == null || !_Data.Any() ? "No data loaded" : "No valid timestamps found";
         }
 
         private void UpdateRowCountText()
         {
             var selectedCount = DataGrid?.SelectedItems.Count ?? 0;
+            if (_sshCapture != null && _sshVisible != null)
+            {
+                RowCountText.Text = $"Rows: {_sshVisible.Count:N0} / Selected: {selectedCount:N0}";
+                return;
+            }
             if (_dataGridView == null)
             {
                 RowCountText.Text = $"Rows: 0 / Selected: {selectedCount:N0}";
@@ -3246,6 +2838,10 @@ namespace NMEA2000Analyzer
                     JsonViewerTextBox.Text = $"Failed to decode PGN data:\n{ex.Message}\n({fileName}:{lineNumber})";
                 }
             }
+            else
+            {
+                JsonViewerTextBox.Clear();
+            }
         }
 
         private static string FormatSelectedRecordYaml(Nmea2000Record record, JsonObject decodedJson)
@@ -3299,10 +2895,7 @@ namespace NMEA2000Analyzer
             return record.PGN switch
             {
                 "126988" => BuildAlertValueSummary(fields),
-                "126983" => JoinNonEmpty(" | ",
-                    BuildAlertLabel(fields, new Dictionary<string, string>(StringComparer.Ordinal)),
-                    BuildAlarmDetails(record, fields)),
-                _ => string.Empty
+                _ => AlarmHistory.BuildSelectedRecordSummary(record, decodedJson)
             };
         }
 

@@ -176,6 +176,30 @@ namespace NMEA2000Analyzer
             return ToToolJson(await PacketAnalysisService.ClearFiltersAsync());
         }
 
+        [McpServerTool(Name = "list_alarms", Title = "List Alarms", OpenWorld = false, ReadOnly = true)]
+        [Description("List the alarm history for the current open data session, matching the Alarms UI window. Alarm sources, labels and event classification come from alarms.json. Returns per-event and per-PGN counts plus a page of entries.")]
+        public static string ListAlarms(
+            [Description("Only include these events, e.g. Triggered, Cleared, Acknowledged, Silenced, Status, Message.")] string[]? events = null,
+            [Description("Only include entries from these PGNs.")] string[]? pgns = null,
+            [Description("Only include entries from these source addresses.")] string[]? srcs = null,
+            [Description("Maximum number of entries to return (default 200, max 1000).")] int? limit = null,
+            [Description("Number of matching entries to skip.")] int? offset = null)
+        {
+            return ToToolJson(PacketAnalysisService.ListAlarms(BuildArguments(
+                ("events", events),
+                ("pgns", pgns),
+                ("srcs", srcs),
+                ("limit", limit),
+                ("offset", offset))));
+        }
+
+        [McpServerTool(Name = "show_alarms_window", Title = "Show Alarms Window", OpenWorld = false, ReadOnly = false, Destructive = false, Idempotent = false)]
+        [Description("Open the Alarms window in the UI for the current open data session, as the Alarms menu item does. Returns whether a window was opened and the entry count.")]
+        public static async Task<string> ShowAlarmsWindow()
+        {
+            return ToToolJson(await PacketAnalysisService.ShowAlarmsWindowAsync());
+        }
+
         [McpServerTool(Name = "get_byte_columns", Title = "Get Byte Columns", OpenWorld = false, ReadOnly = true)]
         [Description("Summarize byte-column variability across packets for a given PGN in the current open data session. Assembled defaults to true.")]
         public static string GetByteColumns(

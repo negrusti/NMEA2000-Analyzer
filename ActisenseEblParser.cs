@@ -3,6 +3,8 @@ using System.IO;
 
 namespace NMEA2000Analyzer
 {
+    internal sealed record CaptureImportIssue(long FileOffset, string Message);
+
     internal enum ActisenseEblDirection
     {
         Received,
@@ -37,13 +39,44 @@ namespace NMEA2000Analyzer
         private const byte EblTimeUtc = 0x03;
         private const byte EblRawCanFrame = 0x07;
 
+        private sealed class EblRecordBuffer
+        {
+            public required int FileOffset { get; init; }
+            public List<byte> Bytes { get; } = new(24);
+        }
+
+        private sealed class N2kStreamState
+        {
+            public List<byte> Message { get; } = new(32);
+            public bool InMessage;
+            public bool DlePending;
+        }
+
+        private static bool CanResumeBstRecord(List<byte> bytes)
+        {
+            return bytes.Count == 0 || bytes[0] == EblRawCanFrame &&
+                (bytes.Count == 1 || bytes[1] == 0x95 &&
+                 (bytes.Count == 2 || bytes[2] is >= 7 and <= 14 && bytes.Count <= bytes[2] + 3));
+        }
+
         public static List<ActisenseEblFrame> ParseFile(string path)
         {
             return Parse(File.ReadAllBytes(path));
         }
 
+        public static List<ActisenseEblFrame> ParseFile(string path, out List<CaptureImportIssue> issues)
+        {
+            return Parse(File.ReadAllBytes(path), out issues);
+        }
+
         public static List<ActisenseEblFrame> Parse(byte[] raw)
         {
+            return Parse(raw, out _);
+        }
+
+        public static List<ActisenseEblFrame> Parse(byte[] raw, out List<CaptureImportIssue> issues)
+        {
+            issues = new List<CaptureImportIssue>();
             var output = new List<ActisenseEblFrame>();
             var decoded = new byte[raw.Length];
             var segments = new List<(int Start, int Length, bool IsEbl, byte EblType)>();
@@ -51,7 +84,7 @@ namespace NMEA2000Analyzer
             var writePosition = 0;
             var segmentStart = 0;
             var escapePending = false;
-            var inEblRecord = false;
+            var records = new Stack<EblRecordBuffer>();
 
             for (var i = 0; i < raw.Length; i++)
             {
@@ -63,11 +96,25 @@ namespace NMEA2000Analyzer
                     switch (value)
                     {
                         case Esc:
-                            decoded[writePosition++] = Esc;
+                            if (records.Count > 0)
+                                records.Peek().Bytes.Add(Esc);
+                            else
+                                decoded[writePosition++] = Esc;
                             break;
 
                         case EscStart:
-                            if (!inEblRecord)
+                            if (records.Count > 0)
+                            {
+                                // EBL metadata can interrupt a length-delimited BST-95
+                                // frame. Suspend it until the metadata record ends.
+                                if (records.Count >= 2 || !CanResumeBstRecord(records.Peek().Bytes))
+                                {
+                                    issues.Add(new CaptureImportIssue(records.Last().FileOffset,
+                                        "Incomplete EBL record interrupted by another record; skipped."));
+                                    records.Clear();
+                                }
+                            }
+                            else
                             {
                                 var nonEblLength = writePosition - segmentStart;
                                 if (nonEblLength > 0)
@@ -75,19 +122,53 @@ namespace NMEA2000Analyzer
                                     segments.Add((segmentStart, nonEblLength, false, 0));
                                 }
 
-                                segmentStart = writePosition;
-                                inEblRecord = true;
                             }
+                            segmentStart = writePosition;
+                            records.Push(new EblRecordBuffer { FileOffset = i - 1 });
                             break;
 
                         case EscEnd:
-                            if (inEblRecord)
+                            if (records.Count > 0)
                             {
-                                var recordLength = writePosition - segmentStart;
-                                var recordType = recordLength > 0 ? decoded[segmentStart] : (byte)0;
-                                segments.Add((segmentStart, recordLength, true, recordType));
+                                var record = records.Pop();
+                                var recordLength = record.Bytes.Count;
+                                var recordType = recordLength > 0 ? record.Bytes[0] : (byte)0;
+                                if (records.Count > 0 &&
+                                    !((recordType == 1 && recordLength == 5) ||
+                                      (recordType == EblTimeUtc && recordLength == 9)))
+                                {
+                                    issues.Add(new CaptureImportIssue(records.Last().FileOffset,
+                                        "Unexpected record inside an incomplete BST frame; incomplete frame skipped."));
+                                    records.Clear();
+                                }
+                                var validBst = recordType != EblRawCanFrame || recordLength == 1 ||
+                                    (recordLength >= 10 && CanResumeBstRecord(record.Bytes) &&
+                                     recordLength == record.Bytes[2] + 3 &&
+                                     ReadUInt32LittleEndian(record.Bytes.ToArray(), 5) <= 0x1FFFFFFF);
+                                var validUtc = recordType != EblTimeUtc || recordLength == 9 &&
+                                    ReadUInt64LittleEndian(record.Bytes.ToArray(), 1) <=
+                                    (ulong)(DateTime.MaxValue.Ticks - DateTime.FromFileTimeUtc(0).Ticks);
+                                if (!validUtc)
+                                    issues.Add(new CaptureImportIssue(record.FileOffset,
+                                        "Invalid UTC timestamp record in EBL capture; timestamp ignored."));
+                                else if (!validBst)
+                                    issues.Add(new CaptureImportIssue(record.FileOffset,
+                                        "Invalid BST-95 command, length or CAN identifier; skipped."));
+                                else
+                                {
+                                    record.Bytes.CopyTo(decoded, writePosition);
+                                    segments.Add((writePosition, recordLength, true, recordType));
+                                    writePosition += recordLength;
+                                }
                                 segmentStart = writePosition;
-                                inEblRecord = false;
+                            }
+                            break;
+                        default:
+                            if (records.Count > 0)
+                            {
+                                issues.Add(new CaptureImportIssue(records.Last().FileOffset,
+                                    $"Invalid EBL escape at file offset {i - 1}; incomplete record skipped."));
+                                records.Clear();
                             }
                             break;
                     }
@@ -98,11 +179,16 @@ namespace NMEA2000Analyzer
                 }
                 else
                 {
-                    decoded[writePosition++] = value;
+                    if (records.Count > 0)
+                        records.Peek().Bytes.Add(value);
+                    else
+                        decoded[writePosition++] = value;
                 }
             }
 
             var tailLength = writePosition - segmentStart;
+            if (records.Count > 0)
+                issues.Add(new CaptureImportIssue(records.Last().FileOffset, "Unterminated EBL record at end of capture; skipped."));
             if (tailLength > 0)
             {
                 segments.Add((segmentStart, tailLength, false, 0));
@@ -112,6 +198,11 @@ namespace NMEA2000Analyzer
             var anchorUtc = DateTime.MinValue;
             uint anchorRelativeMs = 0;
             var anchorRelativeSet = false;
+            var n2kState = new N2kStreamState();
+            var bstClockSet = false;
+            var bstClockUtc = DateTime.MinValue;
+            ushort bstPreviousTick = 0;
+            long bstElapsedMs = 0;
 
             foreach (var segment in segments)
             {
@@ -126,6 +217,8 @@ namespace NMEA2000Analyzer
                     }
                     else if (segment.EblType == EblRawCanFrame)
                     {
+                        if (segment.Length == 1)
+                            continue;
                         var frame = DecodeRawCanFrame(
                             decoded,
                             segment.Start,
@@ -134,21 +227,16 @@ namespace NMEA2000Analyzer
 
                         if (frame != null)
                         {
-                            DateTime timestamp;
-                            if (!hasAnchor)
+                            var tick = (ushort)frame.RelativeTimestampMs;
+                            if (!bstClockSet)
                             {
-                                timestamp = DateTime.MinValue;
+                                bstClockSet = true;
+                                bstClockUtc = hasAnchor ? anchorUtc : DateTime.MinValue;
                             }
                             else
-                            {
-                                if (!anchorRelativeSet)
-                                {
-                                    anchorRelativeMs = frame.RelativeTimestampMs;
-                                    anchorRelativeSet = true;
-                                }
-
-                                timestamp = anchorUtc.AddMilliseconds((long)frame.RelativeTimestampMs - anchorRelativeMs);
-                            }
+                                bstElapsedMs += (ushort)(tick - bstPreviousTick);
+                            bstPreviousTick = tick;
+                            var timestamp = bstClockUtc == DateTime.MinValue ? DateTime.MinValue : bstClockUtc.AddMilliseconds(bstElapsedMs);
 
                             frame = frame with { Timestamp = timestamp };
                             output.Add(frame);
@@ -166,7 +254,8 @@ namespace NMEA2000Analyzer
                     anchorUtc,
                     ref anchorRelativeMs,
                     ref anchorRelativeSet,
-                    output);
+                    output,
+                    n2kState);
             }
 
             return output;
@@ -180,56 +269,40 @@ namespace NMEA2000Analyzer
             DateTime anchorUtc,
             ref uint anchorRelativeMs,
             ref bool anchorRelativeSet,
-            List<ActisenseEblFrame> output)
+            List<ActisenseEblFrame> output,
+            N2kStreamState state)
         {
             var end = start + length;
-            var position = start;
-
-            while (position < end - 1)
+            for (var position = start; position < end; position++)
             {
-                if (decoded[position] != Dle || decoded[position + 1] != Stx)
-                {
-                    position++;
-                    continue;
-                }
-
-                position += 2;
-                var message = new List<byte>(32);
-                var dlePending = false;
+                var value = decoded[position];
                 var complete = false;
-
-                while (position < end)
+                if (state.DlePending)
                 {
-                    var value = decoded[position++];
-
-                    if (dlePending)
+                    state.DlePending = false;
+                    if (value == Stx)
                     {
-                        dlePending = false;
-                        if (value == Dle)
-                        {
-                            message.Add(Dle);
-                        }
-                        else if (value == Etx)
-                        {
-                            complete = true;
-                            break;
-                        }
-                        else if (value == Stx)
-                        {
-                            position--;
-                            break;
-                        }
+                        state.Message.Clear();
+                        state.InMessage = true;
                     }
-                    else if (value == Dle)
-                    {
-                        dlePending = true;
-                    }
+                    else if (value == Dle && state.InMessage)
+                        state.Message.Add(Dle);
                     else
                     {
-                        message.Add(value);
+                        complete = value == Etx && state.InMessage;
+                        state.InMessage = false;
                     }
                 }
-
+                else if (value == Dle)
+                    state.DlePending = true;
+                else if (state.InMessage)
+                    state.Message.Add(value);
+                if (state.Message.Count > 258)
+                {
+                    state.InMessage = false;
+                    state.Message.Clear();
+                }
+                var message = state.Message;
                 if (!complete || message.Count < 3 || !VerifyChecksum(message))
                 {
                     continue;
@@ -262,7 +335,7 @@ namespace NMEA2000Analyzer
                             anchorRelativeSet = true;
                         }
 
-                        timestamp = anchorUtc.AddMilliseconds((long)frame.RelativeTimestampMs - anchorRelativeMs);
+                        timestamp = anchorUtc.AddMilliseconds(unchecked((int)(frame.RelativeTimestampMs - anchorRelativeMs)));
                     }
 
                     output.Add(frame with { Timestamp = timestamp });
@@ -280,12 +353,14 @@ namespace NMEA2000Analyzer
 
         private static ActisenseEblFrame? DecodeRawCanFrame(byte[] decoded, int start, int length, DateTime timestamp)
         {
-            if (length < 9)
+            if (length < 10 || decoded[start] != EblRawCanFrame || decoded[start + 1] != 0x95 ||
+                decoded[start + 2] is < 7 or > 14 || length != decoded[start + 2] + 3)
             {
                 return null;
             }
 
-            var relativeTimestamp = ReadUInt32LittleEndian(decoded, start + 1);
+            // BST-95 is command, byte count, uint16 milliseconds, CAN ID, data.
+            var relativeTimestamp = (uint)(decoded[start + 3] | (decoded[start + 4] << 8));
             var canId = ReadUInt32LittleEndian(decoded, start + 5);
             var dataLength = length - 9;
             var data = new byte[dataLength];
@@ -325,7 +400,7 @@ namespace NMEA2000Analyzer
 
             var dataLength = message[12];
             var dataEnd = 13 + dataLength;
-            if (dataEnd > message.Count - 1)
+            if (dataEnd != message.Count - 1)
             {
                 return null;
             }

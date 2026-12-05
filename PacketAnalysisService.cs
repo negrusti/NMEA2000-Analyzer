@@ -42,7 +42,8 @@ namespace NMEA2000Analyzer
                     result.AssembledRecords,
                     result.FirstTimestamp,
                     result.LastTimestamp,
-                    fullPath);
+                    fullPath,
+                    result.ImportIssues);
             }
 
             return GetOpenDataSummary();
@@ -105,6 +106,9 @@ namespace NMEA2000Analyzer
         public static JsonObject GetOpenDataSummary()
         {
             var session = RequireSession();
+            var captureBounds = session.Format == "PCANView"
+                ? CaptureTimestamp.GetBounds(session.RawRecords)
+                : default;
             return new JsonObject
             {
                 ["name"] = session.Name,
@@ -112,9 +116,14 @@ namespace NMEA2000Analyzer
                 ["sourcePath"] = session.SourcePath,
                 ["rawCount"] = session.RawRecords.Count,
                 ["assembledCount"] = session.AssembledRecords.Count,
-                ["firstTimestamp"] = session.FirstTimestamp?.ToString("o"),
-                ["lastTimestamp"] = session.LastTimestamp?.ToString("o"),
-                ["updatedAt"] = session.UpdatedAt.ToString("o")
+                ["firstTimestamp"] = captureBounds.First?.Format() ?? session.FirstTimestamp?.ToString("o"),
+                ["lastTimestamp"] = captureBounds.Last?.Format() ?? session.LastTimestamp?.ToString("o"),
+                ["updatedAt"] = session.UpdatedAt.ToString("o"),
+                ["importIssues"] = new JsonArray(session.ImportIssues.Select(issue => (JsonNode)new JsonObject
+                {
+                    ["fileOffset"] = issue.FileOffset,
+                    ["message"] = issue.Message
+                }).ToArray())
             };
         }
 
@@ -692,8 +701,8 @@ namespace NMEA2000Analyzer
                             .Select(value => JsonValue.Create(value))
                             .ToArray()),
                         ["sampleSeqs"] = new JsonArray(group.Select(record => JsonValue.Create(record.LogSequenceNumber)).Take(5).ToArray()),
-                        ["firstTimestamp"] = group.Select(record => ParseTimestamp(record.Timestamp)).Where(value => value.HasValue).Min()?.ToString("o"),
-                        ["lastTimestamp"] = group.Select(record => ParseTimestamp(record.Timestamp)).Where(value => value.HasValue).Max()?.ToString("o")
+                        ["firstTimestamp"] = FormatTimestampBound(group, first: true),
+                        ["lastTimestamp"] = FormatTimestampBound(group, first: false)
                     };
                 })
                 .ToArray();
@@ -988,6 +997,80 @@ namespace NMEA2000Analyzer
                     }
 
                     return mainWindow.ClearFiltersFromMcp();
+                },
+                System.Windows.Threading.DispatcherPriority.Normal,
+                cancellationToken);
+        }
+
+        public static JsonObject ListAlarms(JsonObject arguments)
+        {
+            ValidateArguments(arguments, "events", "pgns", "srcs", "limit", "offset");
+
+            var events = ReadStringSet(arguments["events"]);
+            var pgns = ReadStringSet(arguments["pgns"]);
+            var sources = ReadAddressFilter(arguments["srcs"]);
+            var limit = Math.Clamp(arguments["limit"]?.GetValue<int?>() ?? 200, 1, 1000);
+            var offset = Math.Max(0, arguments["offset"]?.GetValue<int?>() ?? 0);
+
+            var session = RequireSession();
+            var all = AlarmHistory.Build(session.AssembledRecords, AlarmHistory.LoadConfig());
+            var filtered = all
+                .Where(entry => events.Count == 0 || events.Contains(entry.Event))
+                .Where(entry => pgns.Count == 0 || pgns.Contains(entry.Pgn))
+                .Where(entry => sources.Count == 0 || sources.Contains(entry.Source))
+                .ToList();
+            var page = filtered.Skip(offset).Take(limit).ToList();
+
+            return new JsonObject
+            {
+                ["file"] = session.Name,
+                ["totalEntries"] = all.Count,
+                ["matchingEntries"] = filtered.Count,
+                ["offset"] = offset,
+                ["returned"] = page.Count,
+                ["eventCounts"] = CountBy(filtered.Select(entry => entry.Event)),
+                ["pgnCounts"] = CountBy(filtered.Select(entry => entry.Pgn)),
+                ["entries"] = new JsonArray(page.Select(entry => (JsonNode)new JsonObject
+                {
+                    ["seq"] = entry.SequenceNumber,
+                    ["timestamp"] = entry.Timestamp,
+                    ["source"] = entry.Source,
+                    ["device"] = entry.Device,
+                    ["pgn"] = entry.Pgn,
+                    ["event"] = entry.Event,
+                    ["alarm"] = entry.Alarm,
+                    ["details"] = entry.Details
+                }).ToArray())
+            };
+        }
+
+        private static JsonObject CountBy(IEnumerable<string> values)
+        {
+            var result = new JsonObject();
+            foreach (var group in values.GroupBy(value => value, StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal))
+            {
+                result[group.Key] = group.Count();
+            }
+
+            return result;
+        }
+
+        public static async Task<JsonObject> ShowAlarmsWindowAsync(CancellationToken cancellationToken = default)
+        {
+            if (Application.Current?.Dispatcher == null)
+            {
+                throw new InvalidOperationException("Application dispatcher is not available.");
+            }
+
+            return await Application.Current.Dispatcher.InvokeAsync(
+                () =>
+                {
+                    if (Application.Current.MainWindow is not MainWindow mainWindow)
+                    {
+                        throw new InvalidOperationException("Main window is not available.");
+                    }
+
+                    return mainWindow.ShowAlarmsWindowFromMcp();
                 },
                 System.Windows.Threading.DispatcherPriority.Normal,
                 cancellationToken);
@@ -1387,23 +1470,7 @@ namespace NMEA2000Analyzer
 
         private static Canboat.Pgn? ResolveDefinitionForRecord(MainWindow.Nmea2000Record record)
         {
-            var app = Application.Current as App;
-            var canboatRoot = app?.CanboatRoot;
-            if (canboatRoot == null)
-            {
-                return null;
-            }
-
-            if (record.PGNListIndex.HasValue &&
-                record.PGNListIndex.Value >= 0 &&
-                record.PGNListIndex.Value < canboatRoot.PGNs.Count)
-            {
-                return canboatRoot.PGNs[record.PGNListIndex.Value];
-            }
-
-            return int.TryParse(record.PGN, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pgn)
-                ? canboatRoot.PGNs.FirstOrDefault(candidate => candidate.PGN == pgn)
-                : null;
+            return PgnDefinitions.ResolveRecordDefinition(record);
         }
 
         private static JsonObject? BuildMatchSuggestionJson(MainWindow.Nmea2000Record record)
@@ -1456,61 +1523,18 @@ namespace NMEA2000Analyzer
 
         private static JsonObject? TryDecodeRecord(MainWindow.Nmea2000Record record)
         {
-            var app = System.Windows.Application.Current as App;
-            var root = app?.CanboatRoot;
-            if (root?.PGNs == null)
-            {
-                return null;
-            }
+            return PgnDefinitions.DecodeRecord(record);
+        }
 
-            try
-            {
-                if (Seatalk1Parser.TryDecodeEmbeddedSeatalk1(record.PGN, record.PayloadBytes) is { } seatalk1Decode)
-                {
-                    return seatalk1Decode;
-                }
-
-                if (record.PGNListIndex.HasValue &&
-                    record.PGNListIndex.Value >= 0 &&
-                    record.PGNListIndex.Value < root.PGNs.Count)
-                {
-                    return PgnDefinitions.DecodePgnData(record.PayloadBytes, root.PGNs[record.PGNListIndex.Value]);
-                }
-
-                var pgnDefinition = root.PGNs.FirstOrDefault(pgn =>
-                    string.Equals(pgn.PGN.ToString(CultureInfo.InvariantCulture), record.PGN, StringComparison.Ordinal));
-
-                return pgnDefinition == null
-                    ? null
-                    : PgnDefinitions.DecodePgnData(record.PayloadBytes, pgnDefinition);
-            }
-            catch
-            {
-                return null;
-            }
+        private static string? FormatTimestampBound(IEnumerable<MainWindow.Nmea2000Record> records, bool first)
+        {
+            var bounds = CaptureTimestamp.GetBounds(records);
+            return (first ? bounds.First : bounds.Last)?.Format();
         }
 
         private static DateTimeOffset? ParseTimestamp(string? timestamp)
         {
-            if (string.IsNullOrWhiteSpace(timestamp))
-            {
-                return null;
-            }
-
-            if (double.TryParse(timestamp, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-            {
-                var wholeSeconds = Math.Truncate(seconds);
-                var fractionalSeconds = seconds - wholeSeconds;
-                return DateTimeOffset.UnixEpoch
-                    .AddSeconds(wholeSeconds)
-                    .AddTicks((long)Math.Round(fractionalSeconds * TimeSpan.TicksPerSecond));
-            }
-
-            return DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
-                ? parsed
-                : TimeSpan.TryParse(timestamp, CultureInfo.InvariantCulture, out var timeSpan)
-                    ? DateTimeOffset.UnixEpoch.Add(timeSpan)
-                    : null;
+            return CaptureTimestamp.ForComparison(timestamp);
         }
 
         private static IReadOnlyList<string> ReadStringArray(JsonNode? node)

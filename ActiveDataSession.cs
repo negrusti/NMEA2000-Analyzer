@@ -12,18 +12,33 @@ namespace NMEA2000Analyzer
         public DateTimeOffset? LastTimestamp { get; init; }
         public DateTimeOffset UpdatedAt { get; init; }
         public string? SourcePath { get; init; }
+        public IReadOnlyList<CaptureImportIssue> ImportIssues { get; init; } = Array.Empty<CaptureImportIssue>();
     }
 
     internal static class ActiveDataSessionService
     {
         private static readonly object SyncRoot = new();
         private static ActiveDataSession? _current;
+        private static Func<ActiveDataSession?>? _liveSnapshot;
 
         public static ActiveDataSession? GetCurrent()
         {
+            Func<ActiveDataSession?>? snapshot;
             lock (SyncRoot)
             {
-                return _current;
+                snapshot = _liveSnapshot;
+                if (snapshot == null) return _current;
+            }
+            // The provider marshals to the UI thread. Never invoke it while holding SyncRoot.
+            return snapshot();
+        }
+
+        public static void SetLiveSource(Func<ActiveDataSession?> snapshot)
+        {
+            lock (SyncRoot)
+            {
+                _current = null;
+                _liveSnapshot = snapshot;
             }
         }
 
@@ -32,6 +47,7 @@ namespace NMEA2000Analyzer
             lock (SyncRoot)
             {
                 _current = null;
+                _liveSnapshot = null;
             }
         }
 
@@ -42,10 +58,12 @@ namespace NMEA2000Analyzer
             IReadOnlyList<MainWindow.Nmea2000Record> assembledRecords,
             DateTimeOffset? firstTimestamp,
             DateTimeOffset? lastTimestamp,
-            string? sourcePath = null)
+            string? sourcePath = null,
+            IReadOnlyList<CaptureImportIssue>? importIssues = null)
         {
             lock (SyncRoot)
             {
+                _liveSnapshot = null;
                 _current = new ActiveDataSession
                 {
                     Name = name,
@@ -55,7 +73,8 @@ namespace NMEA2000Analyzer
                     FirstTimestamp = firstTimestamp,
                     LastTimestamp = lastTimestamp,
                     UpdatedAt = DateTimeOffset.Now,
-                    SourcePath = sourcePath
+                    SourcePath = sourcePath,
+                    ImportIssues = new ReadOnlyCollection<CaptureImportIssue>((importIssues ?? Array.Empty<CaptureImportIssue>()).ToList())
                 };
             }
         }

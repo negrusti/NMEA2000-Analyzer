@@ -1,0 +1,184 @@
+{
+  "TextLinks": [
+    {
+      "Name": "alertText",
+      "DefinitionId": "alertText",
+      "KeyFields": ["Alert Type", "Alert Category", "Alert System", "Alert Sub-System", "Alert ID", "Alert Occurrence Number"],
+      "Text": { "FirstOf": [ { "Field": "Alert Text Description" }, { "Field": "Alert Location Text Description" } ] }
+    },
+    {
+      "Name": "simnetAlarmText",
+      "DefinitionId": "simnetAlarmMessage",
+      "KeyFields": ["Message ID"],
+      "Text": { "Field": "Text" }
+    }
+  ],
+  "Sources": [
+    {
+      "DefinitionId": "seatalkAlarm",
+      "KeyFields": ["Alarm Group", "Alarm ID"],
+      "Label": { "Join": [ { "Field": "Alarm Group" }, { "Field": "Alarm ID" } ] },
+      "Details": [
+        { "Value": { "Field": "Alarm Status" } },
+        { "Label": "Priority", "Value": { "Field": "Alarm Priority" } }
+      ],
+      "Events": [
+        { "Field": "Alarm Status", "Values": ["Alarm condition not met"], "Event": "Cleared" }
+      ],
+      "DefaultEvent": "Triggered"
+    },
+    {
+      "DefinitionId": "seatalkSilenceAlarm",
+      "KeyFields": ["Alarm Group", "Alarm ID"],
+      "Label": { "Join": [ { "Text": "Silence" }, { "Field": "Alarm Group" }, { "Field": "Alarm ID" } ] },
+      "Details": [ { "Value": { "Text": "Silence request" } } ],
+      "DefaultEvent": "Silenced"
+    },
+    {
+      "DefinitionId": "simnetAlarmStatus",
+      "KeyFields": ["Alarm Source Address", "Alarm Category"],
+      "Label": { "Join": [ { "Text": "Simnet" }, { "Field": "Alarm Category" } ] },
+      "Details": [
+        { "Value": { "Field": "Alarm Status" } },
+        { "Label": "Alarm Source", "Value": { "Field": "Alarm Source Address" } }
+      ],
+      "Events": [
+        { "Field": "Alarm Status", "Values": ["Active (unacknowledged)"], "Event": "Triggered" }
+      ],
+      "DefaultEvent": "Status"
+    },
+    {
+      "DefinitionId": "simnetAlarm",
+      "KeyGroup": "simnetAlarm",
+      "KeyFields": ["Address", "Alarm", "Message ID"],
+      "KeyIncludesLabel": true,
+      "Label": { "Join": [ { "Field": "Alarm" }, { "FirstOf": [ { "LinkedText": "simnetAlarmText" }, { "Field": "Message ID" } ] } ] },
+      "Details": [
+        { "Label": "Alarm", "Value": { "Field": "Alarm" } },
+        { "Label": "Message ID", "Value": { "Field": "Message ID" } }
+      ],
+      "DefaultEvent": "Triggered"
+    },
+    {
+      "DefinitionId": "simnetAlarmMessage",
+      "KeyGroup": "simnetAlarm",
+      "KeyFields": ["Address", "Alarm", "Message ID"],
+      "KeyIncludesLabel": true,
+      "Label": { "FirstOf": [ { "Field": "Text" }, { "Join": [ { "Text": "Simnet Alarm Message" }, { "Field": "Message ID" } ] } ] },
+      "Details": [ { "Value": { "Field": "Text" } } ],
+      "DefaultEvent": "Message"
+    },
+    {
+      "DefinitionId": "alert",
+      "KeyGroup": "alert",
+      "KeyFields": ["Alert Type", "Alert Category", "Alert System", "Alert Sub-System", "Alert ID", "Alert Occurrence Number"],
+      "KeyIncludesLabel": true,
+      "Label": { "FirstOf": [
+        { "LinkedText": "alertText" },
+        { "Join": [ { "Field": "Alert Type" }, { "Field": "Alert Category" },
+          { "Join": [ { "Field": "Alert System" }, { "Field": "Alert Sub-System" }, { "Field": "Alert ID" } ], "Separator": "/" } ] }
+      ] },
+      "Details": [
+        { "Label": "State", "Value": { "Field": "Alert State" } },
+        { "Label": "Ack", "Value": { "Field": "Acknowledge Status" } },
+        { "Label": "Silence", "Value": { "Field": "Temporary Silence Status" } },
+        { "Label": "Escalation", "Value": { "Field": "Escalation Status" } },
+        { "Label": "Trigger", "Value": { "Field": "Trigger Condition" } },
+        { "Label": "Threshold", "Value": { "Field": "Threshold Status" } }
+      ],
+      "Events": [
+        { "Field": "Alert State", "Values": ["Normal"], "Event": "Cleared" }
+      ],
+      "DefaultEvent": "Triggered",
+      "SelectedRecordSummary": true
+    },
+    {
+      "DefinitionId": "alertResponse",
+      "KeyGroup": "alert",
+      "KeyFields": ["Alert Type", "Alert Category", "Alert System", "Alert Sub-System", "Alert ID", "Alert Occurrence Number"],
+      "KeyIncludesLabel": true,
+      "Label": { "FirstOf": [
+        { "LinkedText": "alertText" },
+        { "Join": [ { "Field": "Alert Type" }, { "Field": "Alert Category" },
+          { "Join": [ { "Field": "Alert System" }, { "Field": "Alert Sub-System" }, { "Field": "Alert ID" } ], "Separator": "/" } ] }
+      ] },
+      "Details": [
+        { "Label": "Response", "Value": { "Field": "Response Command" } },
+        { "Label": "Occurrence", "Value": { "Field": "Alert Occurrence Number" } }
+      ],
+      "Events": [
+        { "Field": "Response Command", "Values": ["Temporary Silence"], "Event": "Silenced" },
+        { "Field": "Response Command", "Values": ["Acknowledge"], "Event": "Acknowledged" }
+      ],
+      "DefaultEvent": "Response"
+    },
+    {
+      "DefinitionId": "alertText",
+      "KeyGroup": "alert",
+      "KeyFields": ["Alert Type", "Alert Category", "Alert System", "Alert Sub-System", "Alert ID", "Alert Occurrence Number"],
+      "KeyIncludesLabel": true,
+      "Label": { "FirstOf": [
+        { "LinkedText": "alertText" },
+        { "Join": [ { "Field": "Alert Type" }, { "Field": "Alert Category" },
+          { "Join": [ { "Field": "Alert System" }, { "Field": "Alert Sub-System" }, { "Field": "Alert ID" } ], "Separator": "/" } ] }
+      ] },
+      "Details": [
+        { "Value": { "Field": "Alert Text Description" } },
+        { "Value": { "Field": "Alert Location Text Description" } }
+      ],
+      "DefaultEvent": "Text"
+    },
+    {
+      "DefinitionId": "alertConfiguration",
+      "KeyGroup": "alert",
+      "KeyFields": ["Alert Type", "Alert Category", "Alert System", "Alert Sub-System", "Alert ID", "Alert Occurrence Number"],
+      "KeyIncludesLabel": true,
+      "Label": { "FirstOf": [
+        { "LinkedText": "alertText" },
+        { "Join": [ { "Field": "Alert Type" }, { "Field": "Alert Category" },
+          { "Join": [ { "Field": "Alert System" }, { "Field": "Alert Sub-System" }, { "Field": "Alert ID" } ], "Separator": "/" } ] }
+      ] },
+      "Details": [
+        { "Label": "Control", "Value": { "Field": "Alert Control" } },
+        { "Label": "User Assignment", "Value": { "Field": "User Defined Alert Assignment" } },
+        { "Label": "Reactivation", "Value": { "Field": "Reactivation Period" } },
+        { "Label": "Silence Period", "Value": { "Field": "Temporary Silence Period" } },
+        { "Label": "Escalation Period", "Value": { "Field": "Escalation Period" } }
+      ],
+      "DefaultEvent": "Configured"
+    },
+    {
+      "DefinitionId": "alertThreshold",
+      "KeyGroup": "alert",
+      "KeyFields": ["Alert Type", "Alert Category", "Alert System", "Alert Sub-System", "Alert ID", "Alert Occurrence Number"],
+      "KeyIncludesLabel": true,
+      "Label": { "FirstOf": [
+        { "LinkedText": "alertText" },
+        { "Join": [ { "Field": "Alert Type" }, { "Field": "Alert Category" },
+          { "Join": [ { "Field": "Alert System" }, { "Field": "Alert Sub-System" }, { "Field": "Alert ID" } ], "Separator": "/" } ] }
+      ] },
+      "Details": [
+        { "Label": "Parameter", "Value": { "Field": "Parameter Number" } },
+        { "Label": "Method", "Value": { "Field": "Trigger Method" } },
+        { "Label": "Threshold", "Value": { "Field": "Threshold Level" } }
+      ],
+      "DefaultEvent": "Threshold"
+    },
+    {
+      "DefinitionId": "alertValue",
+      "KeyGroup": "alert",
+      "KeyFields": ["Alert Type", "Alert Category", "Alert System", "Alert Sub-System", "Alert ID", "Alert Occurrence Number"],
+      "KeyIncludesLabel": true,
+      "Label": { "FirstOf": [
+        { "LinkedText": "alertText" },
+        { "Join": [ { "Field": "Alert Type" }, { "Field": "Alert Category" },
+          { "Join": [ { "Field": "Alert System" }, { "Field": "Alert Sub-System" }, { "Field": "Alert ID" } ], "Separator": "/" } ] }
+      ] },
+      "Details": [
+        { "Label": "Parameter", "Value": { "Field": "Value Parameter Number" } },
+        { "Label": "Value", "Value": { "Field": "Value Data" } }
+      ],
+      "DefaultEvent": "Value"
+    }
+  ]
+}

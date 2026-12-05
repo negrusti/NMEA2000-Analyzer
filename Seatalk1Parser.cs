@@ -386,10 +386,18 @@ namespace NMEA2000Analyzer
             f.Add(new JsonObject { ["Vane Mode"] = (z & 0x04) != 0 });
             f.Add(new JsonObject { ["Track Mode"] = (z & 0x08) != 0 });
             f.Add(new JsonObject { ["Off Course Alarm"] = (m & 0x04) != 0 });
-            f.Add(new JsonObject { ["Wind Shift Alarm"] = (m & 0x02) != 0 });
+            f.Add(new JsonObject { ["Wind Shift Alarm"] = (m & 0x08) != 0 });
             f.Add(new JsonObject { ["Rudder Position"] = Unit(SignedByte(d.Bytes[6]), "deg", 0) });
             f.Add(new JsonObject { ["Rudder Position Raw"] = $"0x{d.Bytes[6]:X2}" });
-            f.Add(new JsonObject { ["SS"] = $"0x{d.Bytes[7]:X2}" });
+            // SS: SmartPilot status flags. Bits 0x20, 0x10, 0x04 and 0x01 are set but their meaning is not known.
+            var ss = d.Bytes[7];
+            f.Add(new JsonObject { ["Alarm Or Fault Latch"] = (ss & 0x80) != 0 });   // also set during a Wind Shift alarm
+            f.Add(new JsonObject { ["Standby Forced By Control Head Watchdog"] = (ss & 0x40) != 0 });
+            f.Add(new JsonObject { ["Sensor Or Feedback Fault"] = (ss & 0x08) != 0 });
+            f.Add(new JsonObject { ["Rate Gyro Fitted"] = (ss & 0x02) != 0 });
+            f.Add(new JsonObject { ["SS"] = $"0x{ss:X2}" });
+            // TT: the pilot's cruise speed setting (calibration parameter 0x05), whole knots.
+            f.Add(new JsonObject { ["Cruise Speed"] = Unit(d.Bytes[8], "kn", 0) });
             f.Add(new JsonObject { ["TT"] = $"0x{d.Bytes[8]:X2}" });
         }
 

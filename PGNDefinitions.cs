@@ -11,7 +11,7 @@ using static NMEA2000Analyzer.MainWindow;
 
 namespace NMEA2000Analyzer
 {
-    public static class PgnDefinitions
+    public static partial class PgnDefinitions
     {
         private const string CanboatJsonUrl = "https://raw.githubusercontent.com/canboat/canboat/master/docs/canboat.json";
         private static readonly string CanboatJsonPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "canboat.json");
@@ -55,6 +55,7 @@ namespace NMEA2000Analyzer
                         MergeNullValueHandling = MergeNullValueHandling.Ignore
                     });
 
+                    ApplyLocalPgnOverrides(canboatJObject, localJObject);
                     ApplyLocalEnumerationOverrides(canboatJObject, localJObject);
                 }
 
@@ -104,6 +105,28 @@ namespace NMEA2000Analyzer
             catch (Exception ex)
             {
                 throw new Exception($"Failed to download canboat.json from {CanboatJsonUrl}: {ex.Message}", ex);
+            }
+        }
+
+        private static void ApplyLocalPgnOverrides(JObject mergedRoot, JObject localRoot)
+        {
+            if (mergedRoot["PGNs"] is not JArray merged || localRoot["PGNs"] is not JArray local)
+                return;
+            // A local definition with the same PGN and ID replaces that definition.
+            // Other variants of a manufacturer-multiplexed PGN remain independent.
+            foreach (var replacement in local.OfType<JObject>())
+            {
+                var id = replacement.Value<string>("Id");
+                var pgn = replacement.Value<int?>("PGN");
+                if (string.IsNullOrWhiteSpace(id) || !pgn.HasValue)
+                    continue;
+                var matches = merged.OfType<JObject>().Where(candidate =>
+                    candidate.Value<int?>("PGN") == pgn && candidate.Value<string>("Id") == id).ToList();
+                if (matches.Count <= 1)
+                    continue;
+                matches[0].Replace(replacement.DeepClone());
+                foreach (var duplicate in matches.Skip(1))
+                    duplicate.Remove();
             }
         }
 
@@ -678,8 +701,11 @@ namespace NMEA2000Analyzer
             if (pgnDefinition == null)
                 return null;
 
-            if (pgnData == null || (pgnDefinition.Length.HasValue && pgnData.Length * 8 < pgnDefinition.Length.Value))
-                throw new ArgumentException("PGN data is null or insufficient for decoding.");
+            if (pgnDefinition.RepeatingFieldSet2Size > 0 ||
+                pgnDefinition.Fields?.Any(f => f.BitLengthField > 0 || !string.IsNullOrEmpty(f.Condition)) == true)
+                return DecodeSequentialCanboatLayout(pgnData, pgnDefinition);
+
+            ArgumentNullException.ThrowIfNull(pgnData);
 
             var jsonObject = new JsonObject
             {
@@ -689,6 +715,7 @@ namespace NMEA2000Analyzer
                 ["Fields"] = new JsonArray()
             };
             var warnings = new JsonArray();
+            AddPayloadLengthWarning(pgnData, pgnDefinition, warnings);
 
             if (pgnDefinition.Fields == null || pgnDefinition.Fields.Length == 0)
                 return jsonObject;
@@ -696,12 +723,32 @@ namespace NMEA2000Analyzer
             // Determine repeated field set range
             int repeatedFieldStart = pgnDefinition.RepeatingFieldSet1StartField - 1;
             int repeatedFieldCount = pgnDefinition.RepeatingFieldSet1Size;
+            var repeatedStrings = repeatedFieldStart >= 0 && repeatedFieldCount > 0 &&
+                pgnDefinition.Fields.Skip(repeatedFieldStart).Take(repeatedFieldCount)
+                    .Any(field => field.FieldType is "STRING_LAU" or "STRING_LZ");
 
             var currentBitCursor = 0;
 
             for (int i = 0; i < pgnDefinition.Fields.Length; i++)
             {
                 var field = pgnDefinition.Fields[i];
+                if (repeatedFieldStart >= 0 && i >= repeatedFieldStart && i < repeatedFieldStart + repeatedFieldCount)
+                    continue;
+
+                if (repeatedFieldCount > 0 && i == repeatedFieldStart + repeatedFieldCount &&
+                    !field.HasExplicitBitOffset)
+                {
+                    try
+                    {
+                        currentBitCursor = AdvancePastCountedFixedRepeatedSet(pgnData, pgnDefinition, currentBitCursor);
+                    }
+                    catch (Exception ex)
+                    {
+                        AddDecodeWarning(warnings, $"Repeated field extent could not be determined: {ex.Message}");
+                        currentBitCursor = pgnData.Length * 8;
+                    }
+                }
+
                 object? finalValue = null;
                 var effectiveBitOffset = GetEffectiveBitOffset(field, currentBitCursor);
 
@@ -711,21 +758,32 @@ namespace NMEA2000Analyzer
                     continue; // Skip reserved fields
                 }
                  
-                // Skip fields that belong to the repeated set, as they will be processed later
-                if (repeatedFieldStart >= 0 && i >= repeatedFieldStart && i < repeatedFieldStart + repeatedFieldCount)
-                    continue;
-
                 try
                 {
                     if (field.FieldType == "STRING_FIX")
                     {
-                        var rawBytes = new byte[field.BitLength / 8];
-                        Array.Copy(pgnData, effectiveBitOffset / 8, rawBytes, 0, field.BitLength / 8);
-                        var filteredBytes = rawBytes.Where(b => b != 0xFF && b != 0x00).ToArray();
-
-                        // Convert the bytes to an ASCII string and trim padding characters
-                        finalValue = Encoding.ASCII.GetString(filteredBytes).TrimEnd('@', ' ');
-                        currentBitCursor = AdvanceBitCursor(currentBitCursor, effectiveBitOffset, field.BitLength);
+                        var wireBits = field.BitLength;
+                        if (field.BitLengthVariable)
+                        {
+                            if (i != pgnDefinition.Fields.Length - 1 || effectiveBitOffset % 8 != 0)
+                                throw new ArgumentException("A packet-length string must be the final byte-aligned field.");
+                            wireBits = pgnData.Length * 8 - effectiveBitOffset;
+                        }
+                        if (wireBits < 0 || wireBits % 8 != 0 || effectiveBitOffset < 0 ||
+                            effectiveBitOffset + (long)wireBits > pgnData.Length * 8L)
+                            throw new ArgumentException("String field exceeds the payload length.");
+                        var rawBytes = pgnData.AsSpan(effectiveBitOffset / 8, wireBits / 8);
+                        if (field.BitLengthVariable)
+                        {
+                            var terminator = rawBytes.IndexOf((byte)0);
+                            finalValue = Encoding.ASCII.GetString(terminator < 0 ? rawBytes : rawBytes[..terminator]);
+                        }
+                        else
+                        {
+                            var filteredBytes = rawBytes.ToArray().Where(b => b != 0xFF && b != 0x00).ToArray();
+                            finalValue = Encoding.ASCII.GetString(filteredBytes).TrimEnd('@', ' ');
+                        }
+                        currentBitCursor = AdvanceBitCursor(currentBitCursor, effectiveBitOffset, wireBits);
                     }
                     else if (field.FieldType == "STRING_LZ" || field.FieldType == "STRING_LAU")
                     {
@@ -733,9 +791,25 @@ namespace NMEA2000Analyzer
                             pgnData,
                             effectiveBitOffset,
                             field,
-                            allowTruncatedAtEnd: i == pgnDefinition.Fields.Length - 1);
+                            consumeTrailingTerminator: !repeatedStrings);
                         finalValue = decodedString.Value;
                         currentBitCursor = AdvanceBitCursor(currentBitCursor, effectiveBitOffset, decodedString.BitsConsumed);
+                    }
+                    else if (field.FieldType == "BINARY")
+                    {
+                        var wireBits = field.BitLength;
+                        if (pgnDefinition.Fallback == true && i == pgnDefinition.Fields.Length - 1 && effectiveBitOffset <= pgnData.Length * 8)
+                            wireBits = Math.Min(wireBits, pgnData.Length * 8 - effectiveBitOffset);
+                        if (field.BitLengthVariable)
+                        {
+                            if (i != pgnDefinition.Fields.Length - 1 || effectiveBitOffset % 8 != 0)
+                                throw new ArgumentException("A packet-length binary field must be the final byte-aligned field.");
+                            wireBits = checked(pgnData.Length * 8 - effectiveBitOffset);
+                            if (wireBits < 0)
+                                throw new ArgumentException("Binary field starts beyond the payload length.");
+                        }
+                        finalValue = DecodeBinaryField(pgnData, effectiveBitOffset, wireBits);
+                        currentBitCursor = AdvanceBitCursor(currentBitCursor, effectiveBitOffset, wireBits);
                     }
                     else if (field.FieldType == "DYNAMIC_FIELD_KEY")
                     {
@@ -751,12 +825,8 @@ namespace NMEA2000Analyzer
                     }
                     else
                     {
-                        int byteStart = effectiveBitOffset / 8;
-                        int bitStart = effectiveBitOffset % 8;
-                        int bitLength = field.BitLength;
-
                         // Extract the bits from the raw PGN data
-                        ulong rawValue = ExtractBits(pgnData, byteStart, bitStart, bitLength);
+                        ulong rawValue = ExtractFieldBits(pgnData, field, effectiveBitOffset);
 
                         // Decode the value
                         object? decodedValue = DecodeFieldValue(rawValue, field, pgnData, pgnDefinition);
@@ -768,7 +838,7 @@ namespace NMEA2000Analyzer
 
                         // Convert units if applicable
                         finalValue = decodedValue == null ? null : ApplyUnitConversion(decodedValue, field);
-                        currentBitCursor = AdvanceBitCursor(currentBitCursor, effectiveBitOffset, field.BitLength);
+                        currentBitCursor = AdvanceBitCursor(currentBitCursor, effectiveBitOffset, GetFieldWireBitLength(field));
                     }
                 }
                 catch (Exception ex)
@@ -803,6 +873,20 @@ namespace NMEA2000Analyzer
                         AddDecodeWarning(warnings, alertValueWarning);
                     }
                 }
+                else if (TryDecodeDynamicRepeatedFieldSet(pgnData, pgnDefinition, repeatedFields, currentBitCursor, out var dynamicRepeatedFields, out var dynamicWarning))
+                {
+                    if (dynamicRepeatedFields.Count > 0)
+                        jsonObject["RepeatedFields"] = dynamicRepeatedFields;
+                    if (!string.IsNullOrWhiteSpace(dynamicWarning))
+                        AddDecodeWarning(warnings, dynamicWarning);
+                }
+                else if (TryDecodeStringRepeatedFieldSet(pgnData, pgnDefinition, repeatedFields, currentBitCursor, out var stringRepeatedFieldsArray, out var stringRepeatedWarning))
+                {
+                    if (stringRepeatedFieldsArray.Count > 0)
+                        jsonObject["RepeatedFields"] = stringRepeatedFieldsArray;
+                    if (!string.IsNullOrWhiteSpace(stringRepeatedWarning))
+                        AddDecodeWarning(warnings, stringRepeatedWarning);
+                }
                 else if (TryDecodeVariableRepeatedFieldSet(pgnData, pgnDefinition, repeatedFields, out var variableRepeatedFieldsArray, out var variableRepeatedWarning))
                 {
                     if (variableRepeatedFieldsArray.Count > 0)
@@ -826,7 +910,9 @@ namespace NMEA2000Analyzer
                     try
                     {
                         ulong repetitionCount;
-                        var repeatedSetBitLength = repeatedFields.Sum(field => field.BitLength);
+                        var repeatedSetBitLength = repeatedFields.Any(field => field.BitSegments is { Length: > 0 })
+                            ? repeatedFields.Max(field => field.BitOffset + GetFieldWireBitLength(field)) - repeatedFields[0].BitOffset
+                            : repeatedFields.Sum(field => field.BitLength);
                         if (pgnDefinition.RepeatingFieldSet1CountField > 0)
                         {
                             var countField = pgnDefinition.Fields[pgnDefinition.RepeatingFieldSet1CountField - 1];
@@ -863,8 +949,9 @@ namespace NMEA2000Analyzer
                             }
                         }
 
-                        if (maxPossibleRepetitions > 0 && repetitionCount > maxPossibleRepetitions)
+                        if (repetitionCount > maxPossibleRepetitions)
                         {
+                            AddDecodeWarning(warnings, $"Repeated field set declares {repetitionCount} items but only {maxPossibleRepetitions} fit in the payload.");
                             repetitionCount = maxPossibleRepetitions;
                         }
 
@@ -880,12 +967,12 @@ namespace NMEA2000Analyzer
                                 {
                                     var repeatedSetRelativeOffset = field.BitOffset - repeatedFields[0].BitOffset;
                                     int repeatBitOffset = repeatedFields[0].BitOffset + (i * repeatedSetBitLength) + repeatedSetRelativeOffset;
-                                    int repeatByteStart = repeatBitOffset / 8;
-                                    int repeatBitStart = repeatBitOffset % 8;
                                     int repeatBitLength = field.BitLength;
 
-                                    ulong rawValue = ExtractBits(pgnData, repeatByteStart, repeatBitStart, repeatBitLength);
-                                    object? decodedValue = DecodeFieldValue(rawValue, field, pgnData, pgnDefinition);
+                                    ulong rawValue = ExtractFieldBits(pgnData, field, repeatBitOffset);
+                                    object? decodedValue = field.FieldType == "BINARY"
+                                        ? DecodeBinaryField(pgnData, repeatBitOffset, repeatBitLength)
+                                        : DecodeFieldValue(rawValue, field, pgnData, pgnDefinition);
 
                                     if (decodedValue is double rangedValue &&
                                         ((field.RangeMin != null && rangedValue < field.RangeMin) ||
@@ -919,6 +1006,7 @@ namespace NMEA2000Analyzer
             }
 
             AddVictronRegisterDecode(jsonObject, pgnDefinition, pgnData);
+            ValidateNavicoFeatureUnlockReply(pgnDefinition, pgnData, warnings);
 
             if (warnings.Count > 0)
             {
@@ -928,6 +1016,65 @@ namespace NMEA2000Analyzer
             return jsonObject;
         }
 
+        private static int AdvancePastCountedFixedRepeatedSet(byte[] data, Canboat.Pgn definition, int cursor)
+        {
+            if (definition.RepeatingFieldSet1CountField <= 0)
+                throw new NotSupportedException("A trailing field requires a declared repetition count.");
+            var repeated = definition.Fields.Skip(definition.RepeatingFieldSet1StartField - 1)
+                .Take(definition.RepeatingFieldSet1Size).ToArray();
+            if (repeated.Length == 0 || repeated.Any(f => f.BitLength <= 0 || f.BitLengthVariable ||
+                f.FieldType is "STRING_LZ" or "STRING_LAU" or "VARIABLE" or "KEY_VALUE" or
+                    "DYNAMIC_FIELD_KEY" or "DYNAMIC_FIELD_VALUE"))
+                throw new NotSupportedException("Trailing fields after a variable repeated set are not supported.");
+            var countField = definition.Fields[definition.RepeatingFieldSet1CountField - 1];
+            var count = ExtractFieldBits(data, countField, countField.BitOffset);
+            if (IsUnavailableRepeatCount(count, countField))
+                count = 0;
+            var stride = repeated.Any(f => f.BitSegments is { Length: > 0 })
+                ? repeated.Max(f => f.BitOffset + GetFieldWireBitLength(f)) - repeated[0].BitOffset
+                : repeated.Sum(f => f.BitLength);
+            return Math.Max(cursor, checked(repeated[0].BitOffset + checked((int)count * stride)));
+        }
+
+        private static void ValidateNavicoFeatureUnlockReply(Canboat.Pgn definition, byte[] data, JsonArray warnings)
+        {
+            if (definition.Id != "navicoFeatureUnlockResponse")
+                return;
+            if (data.Length < 5)
+            {
+                AddDecodeWarning(warnings, "Feature unlock response header is incomplete.");
+                return;
+            }
+            var count = data[4];
+            if (count > 30)
+                AddDecodeWarning(warnings, "Feature count exceeds the supported 30-record layout.");
+            var expectedLength = 7 + count * 3;
+            if (data.Length != expectedLength)
+            {
+                AddDecodeWarning(warnings, $"Feature unlock response needs {expectedLength} bytes for {count} records; received {data.Length}.");
+                return;
+            }
+
+            // The checksum covers a fixed prefix, the token in network byte order,
+            // the exact record bytes, and the count as its final byte.
+            ushort crc = 0xFFFF;
+            void Feed(byte value)
+            {
+                crc ^= value;
+                for (int bit = 0; bit < 8; bit++)
+                    crc = (ushort)((crc >> 1) ^ ((crc & 1) != 0 ? 0x8408 : 0));
+            }
+            foreach (var value in new byte[] { 0xE9, 0xB8, 0x6F, 0x5B, data[3], data[2] })
+                Feed(value);
+            for (int i = 5; i < expectedLength - 2; i++)
+                Feed(data[i]);
+            Feed(count);
+            crc = (ushort)~crc;
+            var transmitted = data[^2] | (data[^1] << 8);
+            if (transmitted != crc)
+                AddDecodeWarning(warnings, $"Feature unlock checksum mismatch: received 0x{transmitted:X4}, calculated 0x{crc:X4}.");
+        }
+
         private static int GetEffectiveBitOffset(Canboat.Field field, int currentBitCursor)
         {
             if (field.BitLengthVariable || field.FieldType == "STRING_LZ" || field.FieldType == "STRING_LAU")
@@ -935,7 +1082,7 @@ namespace NMEA2000Analyzer
                 return field.BitOffset > 0 ? field.BitOffset : currentBitCursor;
             }
 
-            return field.BitOffset;
+            return field.HasExplicitBitOffset ? field.BitOffset : currentBitCursor;
         }
 
         private static int AdvanceBitCursor(int currentBitCursor, int effectiveBitOffset, int bitsConsumed)
@@ -1009,6 +1156,7 @@ namespace NMEA2000Analyzer
                 }
 
                 var repeatedStartField = pgnDefinition.Fields[pgnDefinition.RepeatingFieldSet1StartField - 1];
+                var formatField = pgnDefinition.Fields[pgnDefinition.RepeatingFieldSet1StartField];
                 var cursor = repeatedStartField.BitOffset / 8;
 
                 for (var i = 0; i < repetitionCount; i++)
@@ -1022,15 +1170,40 @@ namespace NMEA2000Analyzer
                     var parameterNumber = pgnData[cursor++];
                     var valueDataFormat = pgnData[cursor++];
                     var valueDataStart = cursor;
-                    var value = DecodeAlertValueData(pgnData, ref cursor, valueDataFormat);
-                    var rawLength = Math.Max(0, cursor - valueDataStart);
-
                     var repeatedFieldSet = new JsonObject
                     {
                         ["Value Parameter Number"] = parameterNumber,
-                        ["Value Data Format"] = FormatAlertValueDataFormat(valueDataFormat),
-                        ["Value Data"] = CreateJsonNode(value)
+                        ["Value Data Format"] = string.IsNullOrEmpty(formatField.LookupEnumeration)
+                            ? JsonValue.Create(valueDataFormat)
+                            : JsonValue.Create(Lookup(formatField.LookupEnumeration, valueDataFormat))
                     };
+                    if (valueDataFormat != 0x32)
+                    {
+                        // Without a proven extent, another parameter boundary cannot be
+                        // established. Keep all remaining bytes rather than inventing a
+                        // uint64 value and advancing into a possible following item.
+                        repeatedFieldSet["Value Data Raw"] = FormatPayloadSlice(pgnData, cursor, pgnData.Length - cursor);
+                        repeatedFieldSet["Value Data"] = null;
+                        repeatedFieldsArray.Add(repeatedFieldSet);
+                        warning = $"Alert Value format {valueDataFormat} has no supported wire layout; remaining data is retained raw.";
+                        return true;
+                    }
+                    object? value;
+                    try
+                    {
+                        value = DecodeAlertValueData(pgnData, ref cursor);
+                    }
+                    catch (Exception ex)
+                    {
+                        repeatedFieldSet["Value Data"] = null;
+                        repeatedFieldSet["Value Data Raw"] = FormatPayloadSlice(pgnData, valueDataStart, pgnData.Length - valueDataStart);
+                        repeatedFieldSet["Incomplete"] = true;
+                        repeatedFieldsArray.Add(repeatedFieldSet);
+                        warning = $"Alert Value parameter {parameterNumber} could not be decoded: {ex.Message}";
+                        return true;
+                    }
+                    var rawLength = Math.Max(0, cursor - valueDataStart);
+                    repeatedFieldSet["Value Data"] = CreateJsonNode(value);
 
                     if (rawLength > 0)
                     {
@@ -1045,7 +1218,8 @@ namespace NMEA2000Analyzer
                     var trailingBytes = pgnData.AsSpan(cursor).ToArray();
                     if (trailingBytes.Any(value => value != 0x00 && value != 0xFF))
                     {
-                        warning = $"Alert Value payload has {pgnData.Length - cursor} trailing byte(s): {FormatPayloadSlice(pgnData, cursor, pgnData.Length - cursor)}.";
+                        var trailingWarning = $"Alert Value payload has {pgnData.Length - cursor} trailing byte(s): {FormatPayloadSlice(pgnData, cursor, pgnData.Length - cursor)}.";
+                        warning = string.IsNullOrEmpty(warning) ? trailingWarning : warning + " " + trailingWarning;
                     }
                 }
             }
@@ -1057,47 +1231,24 @@ namespace NMEA2000Analyzer
             return true;
         }
 
-        private static object? DecodeAlertValueData(byte[] pgnData, ref int cursor, int valueDataFormat)
+        private static object? DecodeAlertValueData(byte[] pgnData, ref int cursor)
         {
             if (cursor >= pgnData.Length)
             {
-                return null;
+                throw new ArgumentException("STRING_LAU count is missing.");
             }
 
-            if (valueDataFormat == 0x32)
+            var valueField = new Canboat.Field
             {
-                var valueField = new Canboat.Field
-                {
-                    Name = "Value Data",
-                    FieldType = "STRING_LAU",
-                    BitLength = 64,
-                    BitOffset = cursor * 8
-                };
-                var decodedString = DecodeVariableStringField(pgnData, cursor * 8, valueField, allowTruncatedAtEnd: true);
-                var consumedBytes = Math.Max(1, decodedString.BitsConsumed / 8);
-                var availableStringBytes = pgnData.Length - cursor;
-                cursor += Math.Max(consumedBytes, Math.Min(8, availableStringBytes));
-                return decodedString.Value;
-            }
-
-            var availableBytes = Math.Min(8, pgnData.Length - cursor);
-            if (availableBytes <= 0)
-            {
-                return null;
-            }
-
-            var rawValue = ExtractBits(pgnData, cursor, 0, availableBytes * 8);
-            cursor += availableBytes;
-            return rawValue;
-        }
-
-        private static string FormatAlertValueDataFormat(int valueDataFormat)
-        {
-            return valueDataFormat switch
-            {
-                0x32 => "STRING_LAU (50)",
-                _ => valueDataFormat.ToString(CultureInfo.InvariantCulture)
+                Name = "Value Data",
+                FieldType = "STRING_LAU",
+                BitLengthVariable = true,
+                BitOffset = cursor * 8
             };
+            var decodedString = DecodeVariableStringField(pgnData, cursor * 8, valueField,
+                consumeTrailingTerminator: false);
+            cursor += decodedString.BitsConsumed / 8;
+            return decodedString.Value;
         }
 
         private static string FormatPayloadSlice(byte[] data, int start, int length)
@@ -1109,6 +1260,158 @@ namespace NMEA2000Analyzer
 
             var safeLength = Math.Min(length, data.Length - start);
             return string.Join(" ", data.Skip(start).Take(safeLength).Select(value => $"0x{value:X2}"));
+        }
+
+        private static bool TryDecodeDynamicRepeatedFieldSet(
+            byte[] data, Canboat.Pgn definition, Canboat.Field[] fields, int headerEndBit,
+            out JsonArray items, out string? warning)
+        {
+            items = new JsonArray();
+            warning = null;
+            if (fields.Length != 3 || fields[0].FieldType != "DYNAMIC_FIELD_KEY" ||
+                fields[1].FieldType != "DYNAMIC_FIELD_LENGTH" || fields[2].FieldType != "DYNAMIC_FIELD_VALUE")
+                return false;
+
+            var messages = new List<string>();
+            try
+            {
+                var keyField = fields[0];
+                var lengthField = fields[1];
+                var valueField = fields[2];
+                if (keyField.BitLength is <= 0 or > 32 || lengthField.BitLength is <= 0 or > 32)
+                    throw new NotSupportedException("Dynamic key and length fields must have widths from 1 to 32 bits.");
+                var cursor = keyField.HasExplicitBitOffset ? keyField.BitOffset : headerEndBit;
+                var headerBits = checked(keyField.BitLength + lengthField.BitLength);
+                var payloadBits = checked(data.Length * 8);
+                ulong? count = null;
+                if (definition.RepeatingFieldSet1CountField > 0)
+                {
+                    var countField = definition.Fields[definition.RepeatingFieldSet1CountField - 1];
+                    count = ExtractFieldBits(data, countField, countField.BitOffset);
+                    if (IsUnavailableRepeatCount(count.Value, countField))
+                        count = 0;
+                }
+                while (count.HasValue ? (ulong)items.Count < count.Value : cursor < payloadBits)
+                {
+                    if (cursor < 0 || (long)cursor + headerBits > payloadBits)
+                        throw new ArgumentException($"Dynamic record {items.Count + 1} has an incomplete key/length header.");
+                    var key = ExtractFieldBits(data, keyField, cursor);
+                    var length = ExtractFieldBits(data, lengthField, cursor + keyField.BitLength);
+                    cursor += headerBits;
+                    var valueBits = checked((int)length * 8);
+                    var availableBits = Math.Min(valueBits, payloadBits - cursor);
+                    var rawText = DecodeBinaryField(data, cursor, availableBits);
+                    var type = LookupFieldTypeDefinition(keyField.LookupFieldTypeEnumeration, (int)key);
+                    var item = new JsonObject
+                    {
+                        [keyField.Name] = type?.name ?? $"Unknown ({key})",
+                        [keyField.Name + " Code"] = key,
+                        [lengthField.Name] = length,
+                        ["Raw " + valueField.Name] = rawText
+                    };
+                    object? value = length == 0 ? null : rawText;
+                    if (availableBits < valueBits)
+                    {
+                        item[valueField.Name] = null;
+                        item["Incomplete"] = true;
+                        items.Add(item);
+                        throw new ArgumentException($"Dynamic record {items.Count} declares {length} value bytes, but only {(availableBits + 7) / 8} remain.");
+                    }
+                    if (length > 0 && type != null && type.FieldType != "BINARY")
+                    {
+                        var logicalBits = int.TryParse(type.Bits, NumberStyles.Integer, CultureInfo.InvariantCulture, out var bits) && bits > 0 ? bits : valueBits;
+                        var supportedType = type.FieldType is "NUMBER" or "DURATION" or "TIME" or "DATE" or "LOOKUP" or "MMSI" or "PGN" or "DECIMAL";
+                        var supportedLength = type.ValueByteLengths == null || type.ValueByteLengths.Contains((int)length);
+                        if (supportedType && supportedLength && logicalBits <= 64 && valueBits <= logicalBits &&
+                            (valueBits == logicalBits || type.ZeroExtendShortValues))
+                        {
+                            var rawValue = ExtractBits(data, cursor / 8, cursor % 8, valueBits);
+                            var synthetic = CreateDynamicValueField(valueField, type, logicalBits);
+                            var decoded = DecodeFieldValue(rawValue, synthetic);
+                            value = decoded == null ? null : ApplyUnitConversion(decoded, synthetic);
+                        }
+                        else if (supportedType)
+                            messages.Add($"Dynamic key {key} has {valueBits} value bits; its {logicalBits}-bit lookup cannot interpret that width. Raw value retained.");
+                    }
+                    item[valueField.Name] = CreateJsonNode(value);
+                    items.Add(item);
+                    cursor = checked(cursor + valueBits);
+                }
+                if (count.HasValue && cursor < payloadBits)
+                    messages.Add($"Dynamic repeated field set has {(payloadBits - cursor + 7) / 8} unconsumed trailing bytes.");
+            }
+            catch (Exception ex)
+            {
+                messages.Add($"Dynamic repeated field set stopped after {items.Count} records: {ex.Message}");
+            }
+            warning = messages.Count == 0 ? null : string.Join(" ", messages.Distinct());
+            return true;
+        }
+
+        private static bool TryDecodeStringRepeatedFieldSet(
+            byte[] pgnData, Canboat.Pgn definition, Canboat.Field[] fields, int headerEndBit,
+            out JsonArray items, out string? warning)
+        {
+            items = new JsonArray();
+            warning = null;
+            if (!fields.Any(field => field.FieldType is "STRING_LAU" or "STRING_LZ"))
+                return false;
+
+            try
+            {
+                if (definition.RepeatingFieldSet1CountField <= 0 ||
+                    definition.RepeatingFieldSet1CountField > definition.Fields.Length)
+                    throw new ArgumentException("Variable repeated strings require a declared count field.");
+                var countField = definition.Fields[definition.RepeatingFieldSet1CountField - 1];
+                var count = ExtractFieldBits(pgnData, countField, countField.BitOffset);
+                if (IsUnavailableRepeatCount(count, countField))
+                    return true;
+                var cursor = fields[0].HasExplicitBitOffset && fields[0].BitOffset > 0
+                    ? fields[0].BitOffset : headerEndBit;
+                for (ulong i = 0; i < count; i++)
+                {
+                    var item = new JsonObject();
+                    foreach (var field in fields)
+                    {
+                        if (field.FieldType is "STRING_LAU" or "STRING_LZ")
+                        {
+                            var value = DecodeVariableStringField(pgnData, cursor, field, consumeTrailingTerminator: false);
+                            item[field.Name] = CreateJsonNode(value.Value);
+                            cursor = checked(cursor + value.BitsConsumed);
+                        }
+                        else
+                        {
+                            if (field.BitLength <= 0 || field.BitLengthVariable ||
+                                field.FieldType is "VARIABLE" or "KEY_VALUE" or "DYNAMIC_FIELD_VALUE")
+                                throw new NotSupportedException($"Unsupported repeated field '{field.Name}'.");
+                            if (cursor < 0 || (long)cursor + field.BitLength > (long)pgnData.Length * 8)
+                                throw new ArgumentException($"Repeated item {i + 1}, field '{field.Name}' exceeds the payload length.");
+                            if (field.FieldType != "RESERVED")
+                            {
+                                object? value;
+                                if (field.FieldType == "BINARY")
+                                    value = DecodeBinaryField(pgnData, cursor, field.BitLength);
+                                else
+                                {
+                                    var decoded = DecodeFieldValue(ExtractFieldBits(pgnData, field, cursor), field, pgnData, definition);
+                                    value = decoded == null ? null : ApplyUnitConversion(decoded, field);
+                                }
+                                item[field.Name] = CreateJsonNode(value);
+                            }
+                            cursor = checked(cursor + field.BitLength);
+                        }
+                    }
+                    items.Add(item);
+                }
+                if (cursor < pgnData.Length * 8 &&
+                    (cursor % 8 != 0 || pgnData.Skip(cursor / 8).Any(value => value != 0xFF)))
+                    warning = $"Repeated field set has {(pgnData.Length * 8 - cursor + 7) / 8} unconsumed trailing bytes.";
+            }
+            catch (Exception ex)
+            {
+                warning = $"Repeated field set ended after {items.Count} complete items: {ex.Message}";
+            }
+            return true;
         }
 
         private static bool TryDecodeVariableRepeatedFieldSet(
@@ -1338,7 +1641,8 @@ namespace NMEA2000Analyzer
                     case "KEY_VALUE":
                     case "STRING_LZ":
                     case "STRING_LAU":
-                    case "BINARY":
+                        return true;
+                    case "BINARY" when field.BitLengthVariable:
                         return true;
                 }
             }
@@ -1358,7 +1662,7 @@ namespace NMEA2000Analyzer
             byte[] pgnData,
             int bitOffset,
             Canboat.Field field,
-            bool allowTruncatedAtEnd = false)
+            bool consumeTrailingTerminator = true)
         {
             if (bitOffset % 8 != 0)
             {
@@ -1373,13 +1677,13 @@ namespace NMEA2000Analyzer
 
             return field.FieldType switch
             {
-                "STRING_LZ" => DecodeStringLz(pgnData, byteOffset),
-                "STRING_LAU" => DecodeStringLau(pgnData, byteOffset, allowTruncatedAtEnd),
+                "STRING_LZ" => DecodeStringLz(pgnData, byteOffset, consumeTrailingTerminator),
+                "STRING_LAU" => DecodeStringLau(pgnData, byteOffset, consumeTrailingTerminator),
                 _ => throw new NotSupportedException($"Field type '{field.FieldType}' is not supported by variable string decoder.")
             };
         }
 
-        private static (string? Value, int BitsConsumed) DecodeStringLz(byte[] pgnData, int byteOffset)
+        private static (string? Value, int BitsConsumed) DecodeStringLz(byte[] pgnData, int byteOffset, bool consumeTrailingTerminator)
         {
             var declaredLength = pgnData[byteOffset];
             if (declaredLength == byte.MaxValue)
@@ -1397,7 +1701,7 @@ namespace NMEA2000Analyzer
             var text = Encoding.UTF8.GetString(TrimTrailingZeros(payload));
             var totalBytes = 1 + declaredLength;
 
-            if (payloadStart + declaredLength < pgnData.Length && pgnData[payloadStart + declaredLength] == 0x00)
+            if (consumeTrailingTerminator && payloadStart + declaredLength < pgnData.Length && pgnData[payloadStart + declaredLength] == 0x00)
             {
                 totalBytes++;
             }
@@ -1405,7 +1709,7 @@ namespace NMEA2000Analyzer
             return (text, totalBytes * 8);
         }
 
-        private static (string? Value, int BitsConsumed) DecodeStringLau(byte[] pgnData, int byteOffset, bool allowTruncatedAtEnd)
+        private static (string? Value, int BitsConsumed) DecodeStringLau(byte[] pgnData, int byteOffset, bool consumeTrailingTerminator)
         {
             var declaredCount = pgnData[byteOffset];
             if (declaredCount == byte.MaxValue)
@@ -1418,24 +1722,11 @@ namespace NMEA2000Analyzer
                 throw new ArgumentException("STRING_LAU count must be at least 2.");
             }
 
-            var availableCount = pgnData.Length - byteOffset;
             var effectiveCount = declaredCount;
 
             if (byteOffset + declaredCount > pgnData.Length)
             {
-                if (!allowTruncatedAtEnd)
-                {
-                    throw new ArgumentException("STRING_LAU length extends beyond the PGN payload.");
-                }
-
-                // Some AIS payloads appear to carry a trailing STRING_LAU with an
-                // overstated count byte. When the string is the final field, consume
-                // the remaining payload instead of failing the whole field.
-                effectiveCount = (byte)availableCount;
-                if (effectiveCount < 2)
-                {
-                    return (string.Empty, Math.Max(1, (int)effectiveCount) * 8);
-                }
+                throw new ArgumentException("STRING_LAU length extends beyond the PGN payload.");
             }
 
             var encodingType = pgnData[byteOffset + 1];
@@ -1451,7 +1742,7 @@ namespace NMEA2000Analyzer
             };
 
             var totalBytes = effectiveCount;
-            if (encodingType == 0)
+            if (consumeTrailingTerminator && encodingType == 0)
             {
                 if (payloadStart + payloadLength + 1 < pgnData.Length &&
                     pgnData[payloadStart + payloadLength] == 0x00 &&
@@ -1460,7 +1751,7 @@ namespace NMEA2000Analyzer
                     totalBytes += 2;
                 }
             }
-            else if (payloadStart + payloadLength < pgnData.Length && pgnData[payloadStart + payloadLength] == 0x00)
+            else if (consumeTrailingTerminator && payloadStart + payloadLength < pgnData.Length && pgnData[payloadStart + payloadLength] == 0x00)
             {
                 totalBytes++;
             }
@@ -1470,13 +1761,12 @@ namespace NMEA2000Analyzer
 
         private static string DecodeUnicodeLau(ReadOnlySpan<byte> payload)
         {
-            var trimmedPayload = TrimTrailingZeros(payload);
-            if ((trimmedPayload.Length & 1) == 1)
-            {
-                trimmedPayload = trimmedPayload[..^1];
-            }
-
-            return Encoding.Unicode.GetString(trimmedPayload);
+            if ((payload.Length & 1) != 0)
+                throw new ArgumentException("STRING_LAU Unicode payload must contain complete two-byte characters.");
+            var end = payload.Length;
+            while (end >= 2 && payload[end - 2] == 0 && payload[end - 1] == 0)
+                end -= 2;
+            return Encoding.Unicode.GetString(payload[..end]);
         }
 
         private static byte[] TrimTrailingZeros(ReadOnlySpan<byte> payload)
@@ -1659,7 +1949,9 @@ namespace NMEA2000Analyzer
                 BitOffset = valueField.BitOffset,
                 BitStart = valueField.BitStart,
                 Resolution = definition.Resolution == 0 ? 1 : definition.Resolution,
-                Signed = false,
+                Signed = definition.Signed,
+                RawRangeMax = definition.RawRangeMax,
+                SignedRawRangeMax = definition.SignedRawRangeMax,
                 LookupEnumeration = definition.LookupEnumeration,
                 LookupBitEnumeration = definition.LookupBitEnumeration,
                 Unit = definition.Unit,
@@ -1667,6 +1959,70 @@ namespace NMEA2000Analyzer
             };
 
             return syntheticField;
+        }
+
+        private static int GetFieldWireBitLength(Canboat.Field field)
+        {
+            return field.BitSegments is { Length: > 0 }
+                ? field.BitSegments.Max(segment => checked(segment.BitOffset + segment.BitLength)) - field.BitOffset
+                : field.BitLength;
+        }
+
+        private static ulong ExtractFieldBits(byte[] data, Canboat.Field field, int effectiveBitOffset)
+        {
+            if (field.BitSegments is not { Length: > 0 })
+            {
+                if (effectiveBitOffset < 0 || field.BitLength < 0 ||
+                    (long)effectiveBitOffset + field.BitLength > (long)data.Length * 8)
+                    throw new ArgumentException("Numeric field exceeds the payload length.");
+
+                return ExtractBits(data, effectiveBitOffset / 8, effectiveBitOffset % 8, field.BitLength);
+            }
+
+            if (field.BitLength is <= 0 or > 64)
+                throw new ArgumentException("Segmented numeric fields must contain 1 to 64 value bits.");
+
+            ulong value = 0, covered = 0;
+            foreach (var segment in field.BitSegments)
+            {
+                if (segment.BitLength is <= 0 or > 64 || segment.ValueBitOffset < 0 ||
+                    (long)segment.ValueBitOffset + segment.BitLength > field.BitLength)
+                    throw new ArgumentException("Invalid numeric bit segment.");
+
+                var bitOffset = (long)segment.BitOffset + effectiveBitOffset - field.BitOffset;
+                if (bitOffset < 0 || bitOffset + segment.BitLength > (long)data.Length * 8)
+                    throw new ArgumentException("Numeric bit segment exceeds the payload length.");
+
+                var mask = segment.BitLength == 64 ? ulong.MaxValue : (1UL << segment.BitLength) - 1;
+                mask <<= segment.ValueBitOffset;
+                if ((covered & mask) != 0)
+                    throw new ArgumentException("Numeric bit segments overlap in the decoded value.");
+
+                covered |= mask;
+                value |= ExtractBits(data, (int)bitOffset / 8, (int)bitOffset % 8, segment.BitLength) << segment.ValueBitOffset;
+            }
+
+            var expected = field.BitLength == 64 ? ulong.MaxValue : (1UL << field.BitLength) - 1;
+            if (covered != expected)
+                throw new ArgumentException("Numeric bit segments do not cover the decoded value.");
+            return value;
+        }
+
+        private static string DecodeBinaryField(byte[] data, int bitOffset, int bitLength)
+        {
+            if (bitOffset < 0 || bitLength < 0 || (long)bitOffset + bitLength > (long)data.Length * 8)
+            {
+                throw new ArgumentException("Binary field exceeds the payload length.");
+            }
+
+            var bytes = new byte[(bitLength + 7) / 8];
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                var position = bitOffset + i * 8;
+                bytes[i] = (byte)ExtractBits(data, position / 8, position % 8, Math.Min(8, bitLength - i * 8));
+            }
+
+            return string.Join(" ", bytes.Select(value => $"0x{value:X2}"));
         }
 
         // Function to extract bits from the data
@@ -1680,10 +2036,7 @@ namespace NMEA2000Analyzer
                 int bitIndex = (bitStart + i) % 8;
 
                 if (byteIndex >= data.Length)
-                    //throw new ArgumentOutOfRangeException($"Bit extraction exceeds data length: ByteIdx {byteIndex} Data Len {data.Length}");
-                    
-                    // DEBUG Remove and restore the exception
-                    return 0;
+                    throw new ArgumentOutOfRangeException(nameof(bitStart), "Bit extraction exceeds the payload length.");
 
                 if ((data[byteIndex] & (1 << bitIndex)) != 0)
                     value |= (1UL << i);
@@ -1706,6 +2059,16 @@ namespace NMEA2000Analyzer
                 return "Not available";
             }
 
+            if (field.Signed && field.SignedRawRangeMax is long signedRawRangeMax &&
+                DecodeSignedRawValue(rawValue, field.BitLength) > signedRawRangeMax)
+            {
+                return "Not available";
+            }
+
+            if (field.Signed && field.BitLength == 32 && rawValue == int.MaxValue &&
+                field.PhysicalQuantity is "GEOGRAPHICAL_LATITUDE" or "GEOGRAPHICAL_LONGITUDE")
+                return "Not available";
+
             switch (field.FieldType)
             {
                 case "NUMBER":
@@ -1720,7 +2083,17 @@ namespace NMEA2000Analyzer
                     return decodedNumberValue;
 
                 case "FLOAT":
-                    return DecodeSignedOrUnsignedNumber(rawValue, field);
+                    double floatingValue = field.BitLength switch
+                    {
+                        32 => BitConverter.Int32BitsToSingle(unchecked((int)rawValue)),
+                        64 => BitConverter.Int64BitsToDouble(unchecked((long)rawValue)),
+                        _ => throw new NotSupportedException("FLOAT fields require 32 or 64 bits.")
+                    };
+                    if (!double.IsFinite(floatingValue))
+                        return "Not available";
+                    if (field.Offset != 0)
+                        floatingValue += field.Offset;
+                    return floatingValue * field.Resolution;
 
                 case "DECIMAL":
                     return DecodeSignedOrUnsignedNumber(rawValue, field);
@@ -1734,9 +2107,12 @@ namespace NMEA2000Analyzer
                 case "INDIRECT_LOOKUP":
                     return DecodeIndirectLookupValue(rawValue, field, pgnData, pgnDefinition);
                 case "BITLOOKUP":
-                    break;
+                    return DecodeBitLookup(rawValue, field);
                 case "FIELDTYPE_LOOKUP":
-                    break;
+                case "DYNAMIC_FIELD_KEY":
+                    return DecodeDynamicFieldKey(rawValue, field);
+                case "DYNAMIC_FIELD_LENGTH":
+                    return rawValue;
                 case "STRING_LZ":
                     break;
                 case "STRING_LAU":
@@ -1773,6 +2149,11 @@ namespace NMEA2000Analyzer
 
         private static bool IsNotAvailableLookupValue(ulong rawValue, Canboat.Field field)
         {
+            if (field.RawRangeMax is ulong rawRangeMax)
+            {
+                return rawValue > rawRangeMax;
+            }
+
             if (field.BitLength is <= 0 or >= 64)
             {
                 return false;
@@ -1833,20 +2214,18 @@ namespace NMEA2000Analyzer
                 return ((double)rawValue + field.Offset) * field.Resolution;
             }
 
-            if (field.BitLength >= 64)
+            return ((double)DecodeSignedRawValue(rawValue, field.BitLength) + field.Offset) * field.Resolution;
+        }
+
+        private static long DecodeSignedRawValue(ulong rawValue, int bitLength)
+        {
+            if (bitLength >= 64 || bitLength <= 1)
             {
-                return (unchecked((long)rawValue) + field.Offset) * field.Resolution;
+                return unchecked((long)rawValue);
             }
 
-            var signBitMask = 1UL << (field.BitLength - 1);
-            if ((rawValue & signBitMask) == 0)
-            {
-                return ((double)rawValue + field.Offset) * field.Resolution;
-            }
-
-            var valueMask = (1UL << field.BitLength) - 1;
-            long signedValue = (long)(rawValue | ~valueMask);
-            return (signedValue + field.Offset) * field.Resolution;
+            var shift = 64 - bitLength;
+            return unchecked((long)(rawValue << shift)) >> shift;
         }
 
         private static object DecodeIndirectLookupValue(
@@ -1955,7 +2334,9 @@ namespace NMEA2000Analyzer
                 {
                     // Convert seconds to H:M:S format
                     TimeSpan time = TimeSpan.FromSeconds(numericValue);
-                    string hms = $"{(int)time.TotalHours}:{time.Minutes:D2}:{time.Seconds:D2}";
+                    var sign = time.Ticks < 0 ? "-" : "";
+                    var magnitude = time.Duration();
+                    string hms = $"{sign}{(long)magnitude.TotalHours}:{magnitude.Minutes:D2}:{magnitude.Seconds:D2}";
                     return $"{hms}";
                 }
                 else if (field.Unit == "d")
@@ -1969,7 +2350,9 @@ namespace NMEA2000Analyzer
                 }
                 else if (field.Unit == "deg")
                 {
-                    return $"{(int)numericValue} deg {Math.Abs((numericValue - (int)numericValue) * 60):F4} min";
+                    var absoluteDegrees = Math.Abs(numericValue);
+                    var sign = numericValue < 0 ? "-" : "";
+                    return $"{sign}{(int)absoluteDegrees} deg {(absoluteDegrees - (int)absoluteDegrees) * 60:F4} min";
                 }
 
                 else if (!string.IsNullOrEmpty(field.Unit))
@@ -1987,6 +2370,10 @@ namespace NMEA2000Analyzer
 
         private static double RoundByResolution(double value, Canboat.Field field)
         {
+            // IEEE floating-point precision is carried by the value, not Resolution.
+            if (field.FieldType == "FLOAT")
+                return value;
+
             int decimals = GetDisplayDecimals(field);
             if (decimals <= 0)
             {
@@ -1998,6 +2385,9 @@ namespace NMEA2000Analyzer
 
         private static string BuildFixedPointFormat(Canboat.Field field)
         {
+            if (field.FieldType == "FLOAT")
+                return field.BitLength == 32 ? "G9" : "G17";
+
             int decimals = GetDisplayDecimals(field);
             return decimals <= 0 ? "F0" : $"F{decimals}";
         }
@@ -2209,45 +2599,51 @@ namespace NMEA2000Analyzer
         public static void ComputeMatchValueAndBitmask(List<Canboat.Pgn> pgnDefinitions)
         {
             var tupleList = new List<(int PGN, ulong MatchValue, ulong Mask, int PGNIndex)>();
+            var matchFieldsByIndex = new Dictionary<int, Canboat.Field[]>();
 
             for (int i = 0; i < pgnDefinitions.Count; i++)
             {
                 var pgnDefinition = pgnDefinitions[i];
                 ulong matchValue = 0;
                 ulong mask = 0;
-                bool condidionalPgn = false;
 
                 if (pgnDefinition.Fields == null || pgnDefinition.Fields.Length == 0)
                     continue;
 
-                foreach (var field in pgnDefinition.Fields)
-                {
-                    if (field.Match.HasValue)
-                    {
-                        // Create a mask for this field
-                        ulong fieldMask = ((1UL << field.BitLength) - 1) << field.BitOffset;
+                var matchFields = pgnDefinition.Fields.Where(field => field.Match.HasValue).ToArray();
+                if (matchFields.Length > 0)
+                    matchFieldsByIndex[i] = matchFields;
 
-                        // Add the field's Match value to the MatchValue
-                        matchValue |= ((ulong)field.Match.Value << field.BitOffset);
+                foreach (var field in matchFields)
+                {
+                    // The first eight bytes are a quick prefilter. Later match fields
+                    // and split fields are verified against their full wire extents.
+                    if (field.BitOffset >= 0 && field.BitOffset < 64 && field.BitLength > 0 &&
+                        field.BitSegments is not { Length: > 0 })
+                    {
+                        var prefixBits = Math.Min(field.BitLength, 64 - field.BitOffset);
+                        ulong fieldMask = (prefixBits == 64 ? ulong.MaxValue : (1UL << prefixBits) - 1) << field.BitOffset;
+
+                        matchValue |= ((ulong)field.Match!.Value << field.BitOffset) & fieldMask;
 
                         // Add the field's mask to the overall mask
                         mask |= fieldMask;
-                        condidionalPgn = true;
                     }
                 }
 
-                if (condidionalPgn)
-                {
-                    // Add to the dictionary
-                    tupleList.Add((Convert.ToInt32(pgnDefinitions[i].PGN), matchValue, mask, i));
-                    // Debug.WriteLine($"Matching value: {matchValue.ToString("X16")} Mask: {mask.ToString("X16")} PGN: {pgnDefinitions[i].PGN} {pgnDefinitions[i].Description}");
-                }
-                Globals.InitializePGNLookup(tupleList);
+                // Zero-mask definitions are genuine generic fallbacks, indexed with
+                // the conditional variants so every consumer resolves the same way.
+                tupleList.Add((pgnDefinition.PGN, matchValue, mask, i));
             }
+            Globals.PgnMatchFields = matchFieldsByIndex;
+            Globals.InitializePGNLookup(tupleList);
         }
 
         public static int? MatchDataAgainstLookup(byte[] dataBytes, int pgn)
         {
+            var originalBytes = dataBytes;
+            var availableBits = Math.Min(dataBytes.Length, 8) * 8;
+            var availableMask = availableBits == 64 ? ulong.MaxValue : (1UL << availableBits) - 1;
             if (dataBytes.Length < 8)
             {
                 var paddedBytes = new byte[8];
@@ -2259,6 +2655,7 @@ namespace NMEA2000Analyzer
             ulong data = BitConverter.ToUInt64(dataBytes, 0);
 
             int? matchedIndex = null;
+            int? genericIndex = null;
 
             // Iterate through the dictionary. Prefer the last matching definition so
             // later local.json overrides win over earlier upstream canboat entries.
@@ -2267,14 +2664,71 @@ namespace NMEA2000Analyzer
                 ulong matchValue = matcher.Item1;
                 ulong mask = matcher.Item2;
 
+                if (!Globals.PgnMatchFields.TryGetValue(matcher.Item3, out var matchFields))
+                {
+                    genericIndex = matcher.Item3;
+                    continue;
+                }
+
+                if ((mask & ~availableMask) != 0)
+                {
+                    continue;
+                }
+
                 // Apply the mask and check against the match value
-                if ((data & mask) == matchValue)
+                if ((data & mask) == matchValue && matchFields.All(field => MatchesField(originalBytes, field)))
                 {
                     matchedIndex = matcher.Item3;
                 }
             }
 
-            return matchedIndex;
+            return matchedIndex ?? genericIndex;
+        }
+
+        private static bool MatchesField(byte[] data, Canboat.Field field)
+        {
+            if (field.BitLength is <= 0 or > 64)
+                return false;
+            try
+            {
+                return ExtractFieldBits(data, field, field.BitOffset) == (ulong)field.Match!.Value;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+        }
+
+        internal static Canboat.Pgn? ResolveRecordDefinition(Nmea2000Record record)
+        {
+            var root = (Application.Current as App)?.CanboatRoot;
+            if (root?.PGNs == null || !int.TryParse(record.PGN, NumberStyles.Integer, CultureInfo.InvariantCulture, out var pgn))
+                return null;
+            // Cached indices may refer to another definition after reload. Re-resolve
+            // against the current payload and current definition lookup every time.
+            var index = MatchDataAgainstLookup(record.PayloadBytes, pgn);
+            return index is int value && value >= 0 && value < root.PGNs.Count && root.PGNs[value].PGN == pgn
+                ? root.PGNs[value] : null;
+        }
+
+        internal static JsonObject? DecodeRecord(Nmea2000Record record)
+        {
+            try
+            {
+                var definition = ResolveRecordDefinition(record);
+                if (definition?.PreferOverSeatalk1Decoder == true)
+                    return DecodePgnData(record.PayloadBytes, definition);
+                if (Seatalk1Parser.TryDecodeEmbeddedSeatalk1(record.PGN, record.PayloadBytes) is { } seatalk)
+                    return seatalk;
+                if (definition == null)
+                    return null;
+                var decoded = DecodePgnData(record.PayloadBytes, definition);
+                return decoded;
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 }

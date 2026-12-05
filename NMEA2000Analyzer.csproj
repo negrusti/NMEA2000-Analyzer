@@ -8,9 +8,9 @@
     <UseWPF>true</UseWPF>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <SignAssembly>False</SignAssembly>
-    <AssemblyVersion>1.4.22</AssemblyVersion>
-    <FileVersion>1.4.22</FileVersion>
-    <Version>1.4.22</Version>
+    <AssemblyVersion>1.4.23</AssemblyVersion>
+    <FileVersion>1.4.23</FileVersion>
+    <Version>1.4.23</Version>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
@@ -33,6 +33,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="Tests\**" />
     <Compile Remove="artifacts\**" />
     <EmbeddedResource Remove="artifacts\**" />
     <None Remove="artifacts\**" />
@@ -44,6 +45,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Remove="alarms.json" />
     <None Remove="highlight.json" />
     <None Remove="mcp.json" />
     <None Remove="custom.json" />
@@ -54,6 +56,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="alarms.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <Content Include="highlight.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
@@ -101,6 +106,7 @@
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="1.2.0" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="Peak.PCANBasic.NET" Version="4.10.0.964" />
+    <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <PackageReference Include="System.IO.Ports" Version="10.0.0" />
   </ItemGroup>
 

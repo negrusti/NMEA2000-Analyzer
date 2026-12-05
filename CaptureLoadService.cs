@@ -17,6 +17,7 @@ namespace NMEA2000Analyzer
         public required List<MainWindow.Nmea2000Record> AssembledRecords { get; init; }
         public DateTimeOffset? FirstTimestamp { get; init; }
         public DateTimeOffset? LastTimestamp { get; init; }
+        public IReadOnlyList<CaptureImportIssue> ImportIssues { get; init; } = Array.Empty<CaptureImportIssue>();
 
         public int RawCount => RawRecords.Count;
         public int AssembledCount => AssembledRecords.Count;
@@ -37,7 +38,8 @@ namespace NMEA2000Analyzer
         public static async Task<(FileFormats.FileFormat Format, List<MainWindow.Nmea2000Record> RawRecords)> LoadRawAsync(
             string filePath,
             IProgress<FileLoadProgress>? progress = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ICollection<CaptureImportIssue>? importIssues = null)
         {
             cancellationToken.ThrowIfCancellationRequested();
             ReportProgress(progress, "Preparing", "Detecting format...", 2);
@@ -52,7 +54,7 @@ namespace NMEA2000Analyzer
             {
                 FileFormats.FileFormat.TwoCanCsv => await Task.Run(() => FileFormats.LoadTwoCanCsv(filePath, progress), cancellationToken),
                 FileFormats.FileFormat.Actisense => await Task.Run(() => FileFormats.LoadActisense(filePath, progress), cancellationToken),
-                FileFormats.FileFormat.ActisenseEbl => await Task.Run(() => FileFormats.LoadActisenseEbl(filePath, progress), cancellationToken),
+                FileFormats.FileFormat.ActisenseEbl => await Task.Run(() => FileFormats.LoadActisenseEbl(filePath, progress, importIssues), cancellationToken),
                 FileFormats.FileFormat.CanDump1 => await Task.Run(() => FileFormats.LoadCanDump1(filePath, progress), cancellationToken),
                 FileFormats.FileFormat.CanDump2 => await Task.Run(() => FileFormats.LoadCanDump2(filePath, progress), cancellationToken),
                 FileFormats.FileFormat.YDWG => await Task.Run(() => FileFormats.LoadYDWGLog(filePath, progress), cancellationToken),
@@ -68,33 +70,22 @@ namespace NMEA2000Analyzer
 
         public static (DateTimeOffset? FirstTimestamp, DateTimeOffset? LastTimestamp) GetTimestampBounds(IEnumerable<MainWindow.Nmea2000Record> records)
         {
-            DateTimeOffset? firstTimestamp = null;
-            DateTimeOffset? lastTimestamp = null;
-
-            foreach (var record in records)
+            var parsed = records.Select(record => CaptureTimestamp.Parse(record.Timestamp, record.TimestampIsRelative))
+                .Where(timestamp => timestamp.HasValue && timestamp.Value.Kind != CaptureTimestamp.ClockKind.Elapsed);
+            DateTimeOffset? first = null, last = null;
+            foreach (var timestamp in parsed)
             {
-                if (!DateTimeOffset.TryParse(record.Timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp))
-                {
-                    continue;
-                }
-
-                if (!firstTimestamp.HasValue || timestamp < firstTimestamp.Value)
-                {
-                    firstTimestamp = timestamp;
-                }
-
-                if (!lastTimestamp.HasValue || timestamp > lastTimestamp.Value)
-                {
-                    lastTimestamp = timestamp;
-                }
+                var value = timestamp!.Value.Value;
+                if (!first.HasValue || value < first.Value) first = value;
+                if (!last.HasValue || value > last.Value) last = value;
             }
-
-            return (firstTimestamp, lastTimestamp);
+            return (first, last);
         }
 
         public static async Task<CaptureLoadResult> LoadAsync(string filePath, IProgress<FileLoadProgress>? progress = null, CancellationToken cancellationToken = default)
         {
-            var (format, rawRecords) = await LoadRawAsync(filePath, progress, cancellationToken);
+            var issues = new List<CaptureImportIssue>();
+            var (format, rawRecords) = await LoadRawAsync(filePath, progress, cancellationToken, issues);
             cancellationToken.ThrowIfCancellationRequested();
             var processingResult = await Task.Run(() =>
             {
@@ -147,7 +138,8 @@ namespace NMEA2000Analyzer
                 RawRecords = rawRecords,
                 AssembledRecords = processingResult.AssembledRecords,
                 FirstTimestamp = processingResult.FirstTimestamp,
-                LastTimestamp = processingResult.LastTimestamp
+                LastTimestamp = processingResult.LastTimestamp,
+                ImportIssues = issues.AsReadOnly()
             };
         }
     }
