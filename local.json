@@ -29554,6 +29554,230 @@
           "FieldType": "RESERVED"
         }
       ]
+    },
+    {
+      "PGN": 65350,
+      "Id": "simnetMagneticField",
+      "Description": "Simnet: Sensor Vector",
+      "Type": "Single",
+      "Length": 8,
+      "Priority": 2,
+      "Complete": false,
+      "FieldCount": 5,
+      "Fields": [
+        {
+          "Id": "xAxis",
+          "Name": "X Axis",
+          "BitLength": 16,
+          "BitOffset": 0,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "X component of the sensor vector, at 1/10000 per bit.",
+          "Order": 1
+        },
+        {
+          "Id": "yAxis",
+          "Name": "Y Axis",
+          "BitLength": 16,
+          "BitOffset": 16,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "Y component of the sensor vector, at 1/10000 per bit.",
+          "Order": 2
+        },
+        {
+          "Id": "zAxis",
+          "Name": "Z Axis",
+          "BitLength": 16,
+          "BitOffset": 32,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "Z component of the sensor vector, at 1/10000 per bit.",
+          "Order": 3
+        },
+        {
+          "Id": "sensor",
+          "Name": "Sensor",
+          "BitLength": 8,
+          "BitOffset": 48,
+          "BitStart": 0,
+          "Resolution": 1,
+          "Signed": false,
+          "FieldType": "LOOKUP",
+          "LookupEnumeration": "SIMNET_SENSOR_VECTOR_SOURCE",
+          "Order": 4,
+          "Description": "Selects which sensor the X/Y/Z vector comes from."
+        },
+        {
+          "Id": "reserved",
+          "Name": "Reserved",
+          "BitLength": 8,
+          "BitOffset": 56,
+          "BitStart": 0,
+          "Resolution": 1,
+          "Signed": false,
+          "FieldType": "RESERVED",
+          "Order": 5
+        }
+      ],
+      "Explanation": "Proprietary sensor-vector broadcast. Unlike most proprietary PGNs it carries no manufacturer/industry header: bytes 0-5 are three signed 16-bit axis values at 1/10000 per bit, byte 6 selects the sensor, byte 7 is reserved (0xFF)."
+    },
+    {
+      "PGN": 65350,
+      "Id": "simnetSensorVectorMagnetometer",
+      "Description": "Simnet: Magnetometer Vector",
+      "Type": "Single",
+      "Length": 8,
+      "Priority": 2,
+      "Complete": false,
+      "FieldCount": 5,
+      "Fields": [
+        {
+          "Id": "xAxis",
+          "Name": "X Axis",
+          "BitLength": 16,
+          "BitOffset": 0,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "X component of the hard/soft-iron-corrected, mounting-aligned magnetometer vector, at 1/10000 per bit. The physical scale depends on the device calibration and is shown raw-scaled without a unit.",
+          "Order": 1
+        },
+        {
+          "Id": "yAxis",
+          "Name": "Y Axis",
+          "BitLength": 16,
+          "BitOffset": 16,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "Y component of the hard/soft-iron-corrected, mounting-aligned magnetometer vector, at 1/10000 per bit. The physical scale depends on the device calibration and is shown raw-scaled without a unit.",
+          "Order": 2
+        },
+        {
+          "Id": "zAxis",
+          "Name": "Z Axis",
+          "BitLength": 16,
+          "BitOffset": 32,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "Z component of the hard/soft-iron-corrected, mounting-aligned magnetometer vector, at 1/10000 per bit. The physical scale depends on the device calibration and is shown raw-scaled without a unit.",
+          "Order": 3
+        },
+        {
+          "Id": "sensor",
+          "Name": "Sensor",
+          "BitLength": 8,
+          "BitOffset": 48,
+          "BitStart": 0,
+          "Resolution": 1,
+          "Signed": false,
+          "FieldType": "LOOKUP",
+          "LookupEnumeration": "SIMNET_SENSOR_VECTOR_SOURCE",
+          "Order": 4,
+          "Description": "Selects which sensor the X/Y/Z vector comes from.",
+          "Match": 1
+        },
+        {
+          "Id": "reserved",
+          "Name": "Reserved",
+          "BitLength": 8,
+          "BitOffset": 56,
+          "BitStart": 0,
+          "Resolution": 1,
+          "Signed": false,
+          "FieldType": "RESERVED",
+          "Order": 5
+        }
+      ],
+      "Explanation": "Proprietary sensor-vector broadcast. Unlike most proprietary PGNs it carries no manufacturer/industry header: bytes 0-5 are three signed 16-bit axis values at 1/10000 per bit, byte 6 selects the sensor, byte 7 is reserved (0xFF). Sensor 1 is the calibrated magnetometer vector; devices send it only when diagnostic output is enabled."
+    },
+    {
+      "PGN": 65350,
+      "Id": "simnetSensorVectorAccelerometer",
+      "Description": "Simnet: Accelerometer Vector",
+      "Type": "Single",
+      "Length": 8,
+      "Priority": 2,
+      "Complete": false,
+      "FieldCount": 5,
+      "Fields": [
+        {
+          "Id": "xAxis",
+          "Name": "X Axis",
+          "BitLength": 16,
+          "BitOffset": 0,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "X component of the calibrated, mounting-aligned accelerometer vector, at 0.0001 g per bit. At rest the vector magnitude is about 1 g.",
+          "Order": 1,
+          "Unit": "g"
+        },
+        {
+          "Id": "yAxis",
+          "Name": "Y Axis",
+          "BitLength": 16,
+          "BitOffset": 16,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "Y component of the calibrated, mounting-aligned accelerometer vector, at 0.0001 g per bit. At rest the vector magnitude is about 1 g.",
+          "Order": 2,
+          "Unit": "g"
+        },
+        {
+          "Id": "zAxis",
+          "Name": "Z Axis",
+          "BitLength": 16,
+          "BitOffset": 32,
+          "BitStart": 0,
+          "Resolution": 0.0001,
+          "Signed": true,
+          "FieldType": "NUMBER",
+          "Description": "Z component of the calibrated, mounting-aligned accelerometer vector, at 0.0001 g per bit. At rest the vector magnitude is about 1 g.",
+          "Order": 3,
+          "Unit": "g"
+        },
+        {
+          "Id": "sensor",
+          "Name": "Sensor",
+          "BitLength": 8,
+          "BitOffset": 48,
+          "BitStart": 0,
+          "Resolution": 1,
+          "Signed": false,
+          "FieldType": "LOOKUP",
+          "LookupEnumeration": "SIMNET_SENSOR_VECTOR_SOURCE",
+          "Order": 4,
+          "Description": "Selects which sensor the X/Y/Z vector comes from.",
+          "Match": 2
+        },
+        {
+          "Id": "reserved",
+          "Name": "Reserved",
+          "BitLength": 8,
+          "BitOffset": 56,
+          "BitStart": 0,
+          "Resolution": 1,
+          "Signed": false,
+          "FieldType": "RESERVED",
+          "Order": 5
+        }
+      ],
+      "Explanation": "Proprietary sensor-vector broadcast. Unlike most proprietary PGNs it carries no manufacturer/industry header: bytes 0-5 are three signed 16-bit axis values at 1/10000 per bit, byte 6 selects the sensor, byte 7 is reserved (0xFF). Sensor 2 is the calibrated accelerometer (gravity) vector in units of g."
     }
   ],
   "LookupEnumerations": [
@@ -33293,6 +33517,20 @@
         {
           "Name": "No Vessel Position",
           "Value": 3
+        }
+      ]
+    },
+    {
+      "Name": "SIMNET_SENSOR_VECTOR_SOURCE",
+      "MaxValue": 255,
+      "EnumValues": [
+        {
+          "Name": "Magnetometer",
+          "Value": 1
+        },
+        {
+          "Name": "Accelerometer",
+          "Value": 2
         }
       ]
     }

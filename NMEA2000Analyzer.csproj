@@ -8,9 +8,9 @@
     <UseWPF>true</UseWPF>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <SignAssembly>False</SignAssembly>
-    <AssemblyVersion>1.4.23</AssemblyVersion>
-    <FileVersion>1.4.23</FileVersion>
-    <Version>1.4.23</Version>
+    <AssemblyVersion>1.4.24</AssemblyVersion>
+    <FileVersion>1.4.24</FileVersion>
+    <Version>1.4.24</Version>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
